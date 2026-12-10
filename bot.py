@@ -24,7 +24,7 @@ log = logging.getLogger('imei-bot')
 
 TOKEN = os.environ['BOT_TOKEN']
 UNWIRED_API_TOKEN = os.getenv('UNWIRED_API_TOKEN', '').strip()
-UNWIRED_API_URL = os.getenv('UNWIRED_API_URL', 'https://us1.unwiredlabs.com/v2/process.php').strip()
+UNWIRED_API_URL = os.getenv('UNWIRED_API_URL', 'https://ap1.unwiredlabs.com/v2/process').strip()
 DB_CONFIG = {
     'host': os.getenv('DB_HOST', '127.0.0.1'),
     'port': int(os.getenv('DB_PORT', '3306')),
@@ -94,21 +94,24 @@ def locate_cell(row):
     if not UNWIRED_API_TOKEN:
         return {'status': 'not_configured'}
 
-    radio = str(row.get('radio') or 'gsm').strip().lower()
-    # API radio values are expected to be gsm/cdma/wcdma/lte. Normalize common aliases.
-    radio = {'2g': 'gsm', '3g': 'wcdma', '4g': 'lte'}.get(radio, radio)
-    if radio not in {'gsm', 'cdma', 'wcdma', 'lte'}:
-        radio = 'gsm'
+    # Samakan dengan track.php: radio GSM, MCC/MNC dan satu cell (LAC/CID).
+    cell = {
+        'lac': _as_int(row.get('lac'), 'LAC'),
+        'cid': _as_int(row.get('cell_id'), 'CELL ID'),
+    }
+    signal = row.get('signal_strength')
+    if signal is not None and str(signal).strip() != '' and str(signal).strip().lower() != 'null':
+        try:
+            cell['signal'] = int(float(signal))
+        except (TypeError, ValueError):
+            pass
 
     payload = {
         'token': UNWIRED_API_TOKEN,
-        'radio': radio,
+        'radio': 'gsm',
         'mcc': _as_int(row.get('mcc'), 'MCC'),
         'mnc': _as_int(row.get('mnc'), 'MNC'),
-        'cells': [{
-            'lac': _as_int(row.get('lac'), 'LAC'),
-            'cid': _as_int(row.get('cell_id'), 'CELL ID'),
-        }],
+        'cells': [cell],
         'address': 1,
     }
     body = json.dumps(payload).encode('utf-8')
@@ -122,8 +125,12 @@ def locate_cell(row):
         with urllib.request.urlopen(request, timeout=15) as response:
             data = json.loads(response.read().decode('utf-8'))
     except urllib.error.HTTPError as exc:
-        log.warning('BTS lookup HTTP error: %s', exc.code)
-        return {'status': 'http_error', 'code': exc.code}
+        try:
+            detail = exc.read().decode('utf-8', errors='replace')[:500]
+        except Exception:
+            detail = ''
+        log.warning('BTS lookup HTTP error %s: %s', exc.code, detail)
+        return {'status': 'http_error', 'code': exc.code, 'message': detail}
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
         log.warning('BTS lookup connection/response error: %s', exc)
         return {'status': 'connection_error'}
@@ -145,6 +152,16 @@ def format_location(row):
     if result.get('status') == 'not_configured':
         return '📍 HASIL LOKASI BTS\nToken API belum diatur pada file .env.'
     if result.get('status') != 'ok':
+        detail = result.get('message')
+        if isinstance(detail, str) and detail.strip():
+            try:
+                parsed = json.loads(detail)
+                detail = parsed.get('message') or parsed.get('error') or detail
+            except (ValueError, AttributeError):
+                pass
+            detail = re.sub(r'[^\w\s.,:;()/-]', '', str(detail)).strip()[:250]
+            if detail:
+                return f'📍 HASIL LOKASI BTS\nAPI tidak menemukan lokasi: {detail}'
         return '📍 HASIL LOKASI BTS\nLokasi BTS tidak ditemukan atau layanan sedang tidak tersedia.'
 
     lat = result.get('lat')

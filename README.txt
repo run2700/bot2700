@@ -21,3 +21,17 @@ Catatan:
 - Field BTS dibaca dari network.cellTowers[0].
 - Data tanpa salah satu dari MCC, MNC, LAC, atau CELL ID tidak dipilih.
 - Hasil merupakan estimasi lokasi BTS, bukan koordinat GPS perangkat.
+
+
+PENYESUAIAN DENGAN track.php:
+- Endpoint default: https://ap1.unwiredlabs.com/v2/process
+- Radio: gsm
+- Payload berisi token, MCC, MNC, satu cell dengan LAC dan CID, address=1.
+- Signal strength ikut dikirim bila tersedia dan berupa angka.
+- Endpoint dapat ditimpa melalui UNWIRED_API_URL di .env.
+
+PENTING:
+- Bot memakai MCC/MNC/LAC/CELL ID aktual dari database Traccar; angka contoh pada form PHP tidak boleh dipakai sebagai data perangkat.
+- Pastikan struktur p.network memang memiliki network.cellTowers[0] dan data BTS lengkap.
+- API hanya dapat memperkirakan posisi BTS berdasarkan data yang valid; bukan GPS langsung perangkat.
+- Gunakan hanya pada perangkat yang Anda miliki atau dengan izin pemiliknya.
