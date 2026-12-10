@@ -39,7 +39,6 @@ DB_CONFIG = {
 ALLOWED_USERS = {
     int(x.strip()) for x in os.getenv('ALLOWED_USERS', '').split(',') if x.strip()
 }
-LOOKBACK_HOURS = max(1, min(int(os.getenv('LOOKBACK_HOURS', '3')), 168))
 
 # Query uses the Traccar network.cellTowers[0] structure used by the original bot.
 SQL = """
@@ -59,13 +58,17 @@ SELECT
 FROM tc_devices d
 JOIN tc_positions p ON p.deviceid = d.id
 WHERE d.uniqueid = %s
-  AND p.fixtime >= NOW() - INTERVAL %s HOUR
-  AND p.fixtime <= NOW()
   AND p.network IS NOT NULL
   AND JSON_EXTRACT(p.network, '$.cellTowers[0].cellId') IS NOT NULL
   AND JSON_UNQUOTE(JSON_EXTRACT(p.network, '$.cellTowers[0].cellId')) NOT IN ('0', 'null', '')
+  AND JSON_EXTRACT(p.network, '$.cellTowers[0].locationAreaCode') IS NOT NULL
+  AND JSON_UNQUOTE(JSON_EXTRACT(p.network, '$.cellTowers[0].locationAreaCode')) NOT IN ('null', '')
+  AND JSON_EXTRACT(p.network, '$.cellTowers[0].mobileCountryCode') IS NOT NULL
+  AND JSON_UNQUOTE(JSON_EXTRACT(p.network, '$.cellTowers[0].mobileCountryCode')) NOT IN ('null', '')
+  AND JSON_EXTRACT(p.network, '$.cellTowers[0].mobileNetworkCode') IS NOT NULL
+  AND JSON_UNQUOTE(JSON_EXTRACT(p.network, '$.cellTowers[0].mobileNetworkCode')) NOT IN ('null', '')
 ORDER BY p.fixtime DESC
-LIMIT 10
+LIMIT 1
 """
 
 
@@ -73,7 +76,7 @@ def lookup(imei: str):
     conn = pymysql.connect(**DB_CONFIG)
     try:
         with conn.cursor() as cur:
-            cur.execute(SQL, (imei, LOOKBACK_HOURS))
+            cur.execute(SQL, (imei,))
             return cur.fetchall()
     finally:
         conn.close()
@@ -187,7 +190,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         'Perintah:\n'
         '/cek 865167042839820\n'
         '/help\n\n'
-        f'Pencarian mencakup {LOOKBACK_HOURS} jam terakhir.'
+        f'Bot mengambil 1 data terbaru yang memiliki MCC, MNC, LAC, dan CELL ID.'
     )
 
 
@@ -197,7 +200,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         'Gunakan: /cek NOMOR_IMEI\n'
         'Contoh: /cek 865167042839820\n\n'
-        'Bot menampilkan data CELL ID dan estimasi lokasi BTS jika tersedia.'
+        'Bot hanya mengambil 1 data Traccar paling baru yang memiliki MCC, MNC, LAC, dan CELL ID, lalu mengirim data tersebut satu kali ke layanan pencarian lokasi BTS.'
     )
 
 
@@ -217,30 +220,31 @@ async def cek(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rows = await asyncio.to_thread(lookup, imei)
         if not rows:
             await msg.edit_text(
-                f'Tidak ada CELL ID valid untuk IMEI {imei} '
-                f'dalam {LOOKBACK_HOURS} jam terakhir.'
+                f'Tidak ada data BTS lengkap untuk IMEI {imei}. '
+                'Diperlukan MCC, MNC, LAC, dan CELL ID.'
             )
             return
 
-        chunks = []
-        for i, row in enumerate(rows, 1):
-            def val(key):
-                value = row.get(key)
-                return 'Tidak tersedia' if value is None else str(value)
+        # lookup() mengembalikan maksimal satu baris terbaru yang memiliki
+        # seluruh identitas BTS. Karena itu API lokasi hanya dipanggil sekali.
+        row = rows[0]
 
-            location_text = await asyncio.to_thread(format_location, row)
-            chunks.append(
-                f'CATATAN {i}\n'
-                f'IMEI: {val("imei")}\n'
-                f'Waktu: {val("fixtime")}\n'
-                f'CELL ID: {val("cell_id")}\n'
-                f'LAC: {val("lac")}\n'
-                f'MCC: {val("mcc")}\n'
-                f'MNC: {val("mnc")}\n'
-                f'Signal: {val("signal_strength")} dBm\n\n'
-                f'{location_text}'
-            )
-        result = '\n\n──────────────\n\n'.join(chunks)
+        def val(key):
+            value = row.get(key)
+            return 'Tidak tersedia' if value is None else str(value)
+
+        location_text = await asyncio.to_thread(format_location, row)
+        result = (
+            f'DATA BTS TERBARU\n'
+            f'IMEI: {val("imei")}\n'
+            f'Waktu: {val("fixtime")}\n'
+            f'CELL ID: {val("cell_id")}\n'
+            f'LAC: {val("lac")}\n'
+            f'MCC: {val("mcc")}\n'
+            f'MNC: {val("mnc")}\n'
+            f'Signal: {val("signal_strength")} dBm\n\n'
+            f'{location_text}'
+        )
         await msg.edit_text(result[:4000], disable_web_page_preview=True)
     except Exception:
         log.exception('Lookup gagal')
