@@ -29,6 +29,11 @@ install -o root -g root -m 0750 "$TMP" "$APP_DIR/bot.py"
 rm -f "$TMP"
 
  echo "[3/5] Memperbarui dependensi Python..."
+# OCR fallback for IMEI printed under small/blurred barcodes.
+if ! command -v tesseract >/dev/null 2>&1; then
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tesseract-ocr
+fi
 "$APP_DIR/venv/bin/pip" install --upgrade \
   "python-telegram-bot>=20,<23" "PyMySQL>=1.1" "python-dotenv>=1.0" \
   "Pillow>=10" "zxing-cpp>=2.2"

@@ -16,7 +16,7 @@ import pymysql
 from dotenv import load_dotenv
 from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
-from PIL import Image
+from PIL import Image, ImageOps, ImageFilter
 import zxingcpp
 
 load_dotenv('/opt/imei-bot/.env')
@@ -369,14 +369,126 @@ def gps_log_report(imei: str, device=None, power_event=None) -> str:
     )[:3900]
 
 
+def _valid_imei_candidate(value: str):
+    """Normalize a candidate and prefer valid 15-digit IMEIs (Luhn)."""
+    digits = re.sub(r'\D', '', value or '')
+    if not re.fullmatch(r'\d{14,16}', digits):
+        return None
+    if len(digits) == 15:
+        total = 0
+        for index, char in enumerate(digits):
+            number = int(char) * (2 if index % 2 else 1)
+            total += number // 10 + number % 10
+        if total % 10:
+            return None
+    return digits
+
+
 def extract_imei_from_photo(image_bytes: bytes):
-    """Decode 1D/2D barcodes from a Telegram photo."""
-    image = Image.open(io.BytesIO(image_bytes)).convert('RGB')
-    results = zxingcpp.read_barcodes(image)
-    for result in results:
-        value = re.sub(r'\D', '', result.text or '')
-        if re.fullmatch(r'\d{14,16}', value):
-            return value
+    """Extract an IMEI from a Telegram photo or image document.
+
+    Decode common 1D/2D barcodes first, then OCR the printed IMEI. Telegram
+    photo compression often makes the barcode itself too small, so OCR uses
+    enlarged lower/central crops and several Tesseract page-segmentation modes.
+    """
+    try:
+        original = Image.open(io.BytesIO(image_bytes)).convert('RGB')
+    except Exception as exc:
+        log.warning('Format foto tidak dapat dibuka: %s', exc)
+        return None
+
+    width, height = original.size
+    # Keep likely label regions early: many tracker labels are in the lower
+    # half of a portrait photo. Add overlapping tiles for labels elsewhere.
+    boxes = [
+        (0, 0, width, height),
+        (0, int(height * .30), width, height),
+        (0, int(height * .45), width, height),
+        (int(width * .05), int(height * .35), int(width * .95), height),
+        (int(width * .10), int(height * .10), int(width * .90), int(height * .90)),
+    ]
+    for row in range(3):
+        for col in range(3):
+            left = max(0, int(width * col / 3) - int(width * .05))
+            top = max(0, int(height * row / 3) - int(height * .05))
+            right = min(width, int(width * (col + 1) / 3) + int(width * .05))
+            bottom = min(height, int(height * (row + 1) / 3) + int(height * .05))
+            boxes.append((left, top, right, bottom))
+
+    crops = []
+    seen_crops = set()
+    for box in boxes:
+        if box[2] <= box[0] or box[3] <= box[1]:
+            continue
+        crop = original.crop(box)
+        key = (crop.size, hash(crop.tobytes()))
+        if key not in seen_crops:
+            seen_crops.add(key)
+            crops.append(crop)
+
+    # Barcode decoding on original and enlarged grayscale/threshold variants.
+    for crop in crops:
+        scale = max(1, min(5, 1800 // max(crop.size)))
+        if scale > 1:
+            crop = crop.resize((crop.width * scale, crop.height * scale), Image.Resampling.LANCZOS)
+        gray = ImageOps.autocontrast(crop.convert('L'))
+        for variant in (crop, gray, gray.point(lambda px: 255 if px > 145 else 0)):
+            try:
+                for result in zxingcpp.read_barcodes(variant):
+                    value = _valid_imei_candidate(result.text or '')
+                    if value:
+                        log.info('IMEI terbaca dari barcode (%s)', result.format)
+                        return value
+            except Exception as exc:
+                log.debug('Varian barcode gagal diproses: %s', exc)
+
+    # OCR fallback: focus on the printed IMEI label, not unrelated model/serial
+    # numbers. Use several PSM modes because label layout varies by camera.
+    try:
+        import shutil
+        if not shutil.which('tesseract'):
+            log.warning('Tesseract tidak terpasang; OCR foto tidak tersedia.')
+            return None
+
+        translation = str.maketrans({'O': '0', 'Q': '0', 'D': '0', 'I': '1', 'l': '1', '|': '1', 'S': '5'})
+        # OCR likely label crops first, then the remaining tiles.
+        for index, crop in enumerate(crops):
+            scale = max(2, min(5, 2000 // max(crop.size)))
+            enlarged = crop.resize((crop.width * scale, crop.height * scale), Image.Resampling.LANCZOS)
+            gray = ImageOps.autocontrast(enlarged.convert('L'))
+            ocr_images = [gray, gray.filter(ImageFilter.UnsharpMask(radius=2, percent=180, threshold=3))]
+            for ocr_image in ocr_images:
+                buf = io.BytesIO()
+                ocr_image.save(buf, format='PNG')
+                for psm in (6, 11) if index < 7 else (6,):
+                    try:
+                        proc = subprocess.run(
+                            ['tesseract', 'stdin', 'stdout', '--psm', str(psm), '-l', 'eng',
+                             '-c', 'tessedit_char_whitelist=0123456789IME imei:'],
+                            input=buf.getvalue(), stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=8, check=False,
+                        )
+                    except subprocess.TimeoutExpired:
+                        continue
+                    text = proc.stdout.decode('utf-8', errors='ignore')
+                    # First preference: a number explicitly following IMEI.
+                    match = re.search(r'IMEI\s*[:：#]?\s*([0-9OQDI l|S ]{14,28})', text, re.I)
+                    if match:
+                        value = _valid_imei_candidate(match.group(1).translate(translation))
+                        if value:
+                            log.info('IMEI terbaca menggunakan OCR pada label (crop %s, psm %s).', index, psm)
+                            return value
+                    # Fallback: only accept a valid 14-16 digit IMEI (Luhn
+                    # validation for 15 digits rejects most serial/model numbers).
+                    for raw in re.findall(r'(?<!\d)[0-9OQDI l|S]{14,28}(?!\d)', text, re.I):
+                        value = _valid_imei_candidate(raw.translate(translation))
+                        if value:
+                            log.info('IMEI terbaca menggunakan OCR (crop %s, psm %s).', index, psm)
+                            return value
+    except Exception as exc:
+        log.warning('Fallback OCR tidak tersedia/gagal: %s', exc)
+
+    log.warning('IMEI tidak ditemukan pada foto (ukuran %sx%s).', width, height)
     return None
 
 
@@ -537,12 +649,13 @@ async def photo_imei(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update):
         return await deny(update)
     message = update.effective_message
-    if not message or not message.photo:
+    if not message or (not message.photo and not (message.document and (message.document.mime_type or '').startswith('image/'))):
         return
 
-    notice = await message.reply_text('Membaca barcode pada foto...')
+    notice = await message.reply_text('Membaca barcode/angka IMEI pada foto...')
     try:
-        photo = await message.photo[-1].get_file()
+        media = message.photo[-1] if message.photo else message.document
+        photo = await media.get_file()
         image_bytes = bytes(await photo.download_as_bytearray())
         imei = await asyncio.to_thread(extract_imei_from_photo, image_bytes)
         if not imei and message.caption:
@@ -571,7 +684,7 @@ def main():
     app.add_handler(CommandHandler('cek', cek))
     app.add_handler(CommandHandler('lokasi', lokasi_cmd))
     app.add_handler(CommandHandler('gps', gps_cmd))
-    app.add_handler(MessageHandler(filters.PHOTO, photo_imei))
+    app.add_handler(MessageHandler(filters.PHOTO | filters.Document.IMAGE, photo_imei))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_input))
     log.info('Layanan bot mulai berjalan.')
     app.run_polling()
