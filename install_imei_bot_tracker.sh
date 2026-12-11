@@ -22,7 +22,7 @@ echo "== 2/7 Menyiapkan direktori dan virtualenv =="
 install -d -m 0750 "$APP_DIR"
 python3 -m venv "$APP_DIR/venv"
 "$APP_DIR/venv/bin/pip" install --upgrade pip
-"$APP_DIR/venv/bin/pip" install "python-telegram-bot>=20,<23" "PyMySQL>=1.1" "python-dotenv>=1.0"
+"$APP_DIR/venv/bin/pip" install "python-telegram-bot>=20,<23" "PyMySQL>=1.1" "python-dotenv>=1.0" "Pillow>=10" "zxing-cpp>=2.2"
 
 echo "== 3/7 Meminta konfigurasi =="
 read -r -p "Token BOT Telegram BARU dari BotFather: " BOT_TOKEN

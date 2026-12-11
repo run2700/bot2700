@@ -23,6 +23,9 @@ if [[ -f "$APP_DIR/bot.py" ]]; then
 fi
 install -o root -g root -m 0750 "$SCRIPT_DIR/bot.py" "$APP_DIR/bot.py"
 
+# Barcode decoding dependencies for Telegram photo input.
+"$APP_DIR/venv/bin/pip" install "Pillow>=10" "zxing-cpp>=2.2"
+
 read -r -s -p "Token API lokasi BTS baru (kosongkan untuk tetap memakai token yang tersimpan): " API_TOKEN
 echo
 if [[ -n "$API_TOKEN" ]]; then
@@ -50,6 +53,24 @@ tmp.replace(p)
 PY
   unset API_TOKEN
 fi
+
+
+"$APP_DIR/venv/bin/python" - <<'PY'
+from pathlib import Path
+p = Path('/opt/imei-bot/.env')
+lines = p.read_text().splitlines() if p.exists() else []
+defaults = {
+    'TRACKER_LOG_PATH': '/opt/traccar/logs/tracker-server.log',
+    'GPS_ACTIVE_MINUTES': '10',
+}
+for key, value in defaults.items():
+    if not any(line.startswith(key + '=') for line in lines):
+        lines.append(f'{key}={value}')
+tmp = p.with_suffix('.env.tmp')
+tmp.write_text('\n'.join(lines) + '\n')
+tmp.chmod(0o600)
+tmp.replace(p)
+PY
 
 chmod 600 "$APP_DIR/.env"
 systemctl restart "$SERVICE_NAME"
