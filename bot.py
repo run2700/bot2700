@@ -90,6 +90,66 @@ def lookup(imei: str):
         conn.close()
 
 
+def get_vehicle_and_powercut(imei: str):
+    """Return device identity and newest confirmed powerCut alarm for this IMEI."""
+    conn = pymysql.connect(**DB_CONFIG)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, name, uniqueid FROM tc_devices WHERE uniqueid = %s LIMIT 1",
+                (imei,),
+            )
+            device = cur.fetchone()
+            if not device:
+                return None, None
+
+            cur.execute(
+                """SELECT eventtime
+                   FROM tc_events
+                   WHERE deviceid = %s
+                     AND type = 'alarm'
+                     AND attributes LIKE %s
+                   ORDER BY eventtime DESC, id DESC
+                   LIMIT 1""",
+                (device['id'], '%"alarm":"powerCut"%'),
+            )
+            event = cur.fetchone()
+            return device, event
+    finally:
+        conn.close()
+
+
+def split_vehicle_name(name):
+    """Extract a likely Indonesian plate suffix from tc_devices.name."""
+    clean = str(name or '').strip()
+    match = re.search(r'(?i)(?:^|\s)([A-Z]{1,2})\s*(\d{1,4})\s*([A-Z]{1,3})$', clean)
+    if not match:
+        return clean or 'Tidak tersedia', 'Tidak terpisah dari nama kendaraan'
+    plate = f'{match.group(1).upper()} {match.group(2)} {match.group(3).upper()}'
+    vehicle_name = clean[:match.start()].strip(' -') or clean
+    return vehicle_name, plate
+
+
+def vehicle_header(imei, device):
+    if not device:
+        return f'IMEI: {imei}\nNama kendaraan: Tidak ditemukan di database\nNomor polisi: Tidak tersedia'
+    vehicle_name, plate = split_vehicle_name(device.get('name'))
+    return (
+        f'Nama kendaraan: {vehicle_name}\n'
+        f'Nomor polisi: {plate}\n'
+        f'IMEI: {device.get("uniqueid") or imei}'
+    )
+
+
+def powercut_text(event):
+    if not event or not event.get('eventtime'):
+        return '🔌 POWER CUT OFF TERAKHIR: Belum ada event Power Cut Off.'
+    event_time = event['eventtime']
+    if hasattr(event_time, 'strftime'):
+        event_time = event_time.strftime('%d-%m-%Y %H:%M:%S')
+    return f'🔌 POWER CUT OFF TERAKHIR: TERDETEKSI\nWaktu: {event_time}'
+
+
 def _as_int(value, field):
     try:
         return int(str(value).strip())
@@ -222,13 +282,15 @@ def read_latest_gps_logs(imei: str, limit: int = 5):
     return matching[-limit:], None
 
 
-def gps_log_report(imei: str) -> str:
+def gps_log_report(imei: str, device=None, power_event=None) -> str:
+    identity = vehicle_header(imei, device)
+    power_text = powercut_text(power_event)
     lines, error = read_latest_gps_logs(imei, 5)
     if error:
-        return f'📡 STATUS GPS / LOG\n{error}\nPastikan TRACKER_LOG_PATH benar dan service bot punya izin baca.'
+        return f'📡 CEK STATUS GPS\n{identity}\n{power_text}\n\n{error}\nPastikan TRACKER_LOG_PATH benar dan service bot punya izin baca.'
     if not lines:
         return (
-            f'📡 STATUS GPS / LOG\nIMEI: {imei}\n'
+            f'📡 CEK STATUS GPS\n{identity}\n{power_text}\n'
             'Belum ada baris log untuk IMEI ini. Perangkat belum mengirim data atau log belum mencatatnya.'
         )
 
@@ -248,7 +310,7 @@ def gps_log_report(imei: str) -> str:
         if pos:
             latest_position = (pos.group(1).strip(), float(pos.group(2)), float(pos.group(3)), line)
 
-    status = 'BELUM ADA DATA GPS'
+    status = online_state[0] if online_state else 'BELUM DIKETAHUI'
     extra = ''
     if latest_position:
         try:
@@ -256,27 +318,28 @@ def gps_log_report(imei: str) -> str:
             age_seconds = max(0, (datetime.now() - fix_time).total_seconds())
             age_minutes = age_seconds / 60
             if age_minutes <= GPS_ACTIVE_MINUTES:
-                status = 'GPS AKTIF (ada laporan posisi terbaru)'
+                position_state = f'Posisi diperbarui {int(age_minutes)} menit lalu'
             else:
-                status = f'TIDAK ADA UPDATE GPS BARU ({int(age_minutes)} menit sejak posisi terakhir)'
+                position_state = f'Posisi lama: {int(age_minutes)} menit sejak update terakhir'
             lat, lon = latest_position[1], latest_position[2]
             extra = (
+                f'\n{position_state}'
                 f'\nPosisi terakhir: {latest_position[0]}'
                 f'\nLatitude: {lat:.6f}\nLongitude: {lon:.6f}'
                 f'\nPeta: https://www.google.com/maps?q={lat:.6f},{lon:.6f}'
             )
         except ValueError:
-            status = 'ADA DATA POSISI (waktu tidak dapat dibaca)'
+            extra = '\nWaktu posisi tidak dapat dibaca'
 
     if online_state:
-        extra += f'\nKoneksi perangkat: {online_state[0]}'
+        extra += f'\nEvent koneksi terakhir: {online_state[0]}'
     else:
-        extra += '\nKoneksi perangkat: belum ada event online/offline pada 5 baris terbaru'
+        extra += '\nEvent online/offline tidak ditemukan pada 5 baris log terbaru'
 
     # Limit the raw diagnostic output to the five newest matching lines.
     raw = '\n'.join(lines)
     return (
-        f'📡 CEK GPS REALTIME\nIMEI: {imei}\nStatus: {status}{extra}'
+        f'📡 CEK STATUS GPS\n{identity}\nStatus GPS: {status}{extra}\n{power_text}'
         f'\n\n5 BARIS LOG TERBARU:\n{raw}'
     )[:3900]
 
@@ -296,19 +359,21 @@ async def run_imei_check(message, imei: str, mode: str = 'gps'):
     if mode == 'bts':
         status_msg = await message.reply_text(f'Mencari data lokasi BTS untuk IMEI {imei}...')
         try:
+            device, power_event = await asyncio.to_thread(get_vehicle_and_powercut, imei)
             rows = await asyncio.to_thread(lookup, imei)
             if not rows:
                 await status_msg.edit_text(
-                    f'📍 CEK LOKASI IMEI\nIMEI: {imei}\nData CELL ID/LAC belum tersedia.'
+                    f'📍 CEK LOKASI IMEI\n{vehicle_header(imei, device)}\n'
+                    f'{powercut_text(power_event)}\nData CELL ID/LAC belum tersedia.'
                 )
                 return
             row = rows[0]
             location_text = await asyncio.to_thread(format_location, row)
             result = (
-                f'📍 CEK LOKASI IMEI\nIMEI: {row.get("imei")}\nWaktu: {row.get("fixtime")}\n'
+                f'📍 CEK LOKASI IMEI\n{vehicle_header(imei, device)}\nWaktu: {row.get("fixtime")}\n'
                 f'CELL ID: {row.get("cell_id")}\nLAC: {row.get("lac")}\n'
                 f'MCC: {row.get("mcc")}\nMNC: {row.get("mnc")}\n'
-                f'Signal: {row.get("signal_strength")} dBm\n\n{location_text}'
+                f'Signal: {row.get("signal_strength")} dBm\n{powercut_text(power_event)}\n\n{location_text}'
             )
             await status_msg.edit_text(result[:3900], disable_web_page_preview=True)
         except Exception:
@@ -318,8 +383,9 @@ async def run_imei_check(message, imei: str, mode: str = 'gps'):
 
     status_msg = await message.reply_text(f'Memeriksa status GPS untuk IMEI {imei}...')
     try:
+        device, power_event = await asyncio.to_thread(get_vehicle_and_powercut, imei)
         # Read a finite log snapshot; the read finishes before the report is sent.
-        gps_text = await asyncio.to_thread(gps_log_report, imei)
+        gps_text = await asyncio.to_thread(gps_log_report, imei, device, power_event)
         await status_msg.edit_text(gps_text, disable_web_page_preview=True)
     except Exception:
         log.exception('Pengecekan GPS gagal')
