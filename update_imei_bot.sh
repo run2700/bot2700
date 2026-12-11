@@ -1,67 +1,47 @@
 #!/usr/bin/env bash
+# Update bot directly from GitHub; keep existing .env and database settings.
 set -Eeuo pipefail
 APP_DIR="/opt/imei-bot"
 SERVICE_NAME="imei-bot"
-SCRIPT_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
+REPO_RAW="https://raw.githubusercontent.com/run2700/bot2700/main"
 
-if [[ "$EUID" -ne 0 ]]; then
-  echo "Jalankan sebagai root: sudo bash $0"
+if [[ "${EUID}" -ne 0 ]]; then
+  echo "Jalankan: curl -fsSL https://raw.githubusercontent.com/run2700/bot2700/main/update_imei_bot.sh | sudo bash"
   exit 1
 fi
-if [[ ! -f "$APP_DIR/.env" ]]; then
-  echo "File $APP_DIR/.env tidak ditemukan. Pastikan bot lama sudah terpasang."
-  exit 1
-fi
-if [[ ! -x "$APP_DIR/venv/bin/python" ]]; then
-  echo "Virtualenv bot tidak ditemukan: $APP_DIR/venv"
+if [[ ! -f "$APP_DIR/.env" || ! -x "$APP_DIR/venv/bin/python" ]]; then
+  echo "Instalasi lama tidak ditemukan di $APP_DIR. Jalankan installer untuk instalasi baru."
   exit 1
 fi
 
+command -v curl >/dev/null 2>&1 || { apt-get update && apt-get install -y curl; }
 install -d -m 0750 "$APP_DIR"
-if [[ -f "$APP_DIR/bot.py" ]]; then
-  cp -a "$APP_DIR/bot.py" "$APP_DIR/bot.py.backup.$(date +%Y%m%d-%H%M%S)"
-fi
-install -o root -g root -m 0750 "$SCRIPT_DIR/bot.py" "$APP_DIR/bot.py"
+TMP="$APP_DIR/bot.py.download"
+BACKUP="$APP_DIR/bot.py.backup.$(date +%Y%m%d-%H%M%S)"
 
-# Barcode decoding dependencies for Telegram photo input.
-"$APP_DIR/venv/bin/pip" install "Pillow>=10" "zxing-cpp>=2.2"
+ echo "[1/5] Mengunduh bot terbaru dari GitHub..."
+curl --fail --location --silent --show-error "$REPO_RAW/bot.py" -o "$TMP"
+"$APP_DIR/venv/bin/python" -m py_compile "$TMP"
 
-read -r -s -p "Token API lokasi BTS baru (kosongkan untuk tetap memakai token yang tersimpan): " API_TOKEN
-echo
-if [[ -n "$API_TOKEN" ]]; then
-  API_TOKEN="$API_TOKEN" "$APP_DIR/venv/bin/python" - <<'PY'
-import os
-from pathlib import Path
-p = Path('/opt/imei-bot/.env')
-lines = p.read_text().splitlines() if p.exists() else []
-key = 'UNWIRED_API_TOKEN'
-value = os.environ['API_TOKEN']
-new = []
-found = False
-for line in lines:
-    if line.startswith(key + '='):
-        new.append(key + '=' + value)
-        found = True
-    else:
-        new.append(line)
-if not found:
-    new.append(key + '=' + value)
-tmp = p.with_suffix('.env.tmp')
-tmp.write_text('\n'.join(new) + '\n')
-tmp.chmod(0o600)
-tmp.replace(p)
-PY
-  unset API_TOKEN
-fi
+ echo "[2/5] Backup dan pasang file..."
+[[ ! -f "$APP_DIR/bot.py" ]] || cp -a "$APP_DIR/bot.py" "$BACKUP"
+install -o root -g root -m 0750 "$TMP" "$APP_DIR/bot.py"
+rm -f "$TMP"
 
+ echo "[3/5] Memperbarui dependensi Python..."
+"$APP_DIR/venv/bin/pip" install --upgrade \
+  "python-telegram-bot>=20,<23" "PyMySQL>=1.1" "python-dotenv>=1.0" \
+  "Pillow>=10" "zxing-cpp>=2.2"
 
+ echo "[4/5] Memastikan konfigurasi tambahan tersedia (isi .env lama dipertahankan)..."
 "$APP_DIR/venv/bin/python" - <<'PY'
 from pathlib import Path
 p = Path('/opt/imei-bot/.env')
-lines = p.read_text().splitlines() if p.exists() else []
+lines = p.read_text().splitlines()
 defaults = {
     'TRACKER_LOG_PATH': '/opt/traccar/logs/tracker-server.log',
     'GPS_ACTIVE_MINUTES': '10',
+    'UNWIRED_API_URL': 'https://ap1.unwiredlabs.com/v2/process',
 }
 for key, value in defaults.items():
     if not any(line.startswith(key + '=') for line in lines):
@@ -71,14 +51,21 @@ tmp.write_text('\n'.join(lines) + '\n')
 tmp.chmod(0o600)
 tmp.replace(p)
 PY
-
 chmod 600 "$APP_DIR/.env"
+
+ echo "[5/5] Restart dan verifikasi service..."
 systemctl restart "$SERVICE_NAME"
-sleep 2
+sleep 3
 if systemctl is-active --quiet "$SERVICE_NAME"; then
-  echo "Update selesai. Service $SERVICE_NAME aktif."
-  echo "Cek log: journalctl -u $SERVICE_NAME -n 50 --no-pager"
+  echo "UPDATE BERHASIL. Bot imei-bot aktif."
+  echo "Backup: ${BACKUP:-tidak ada file sebelumnya}"
+  echo "Log: journalctl -u imei-bot -n 50 --no-pager"
 else
-  echo "Service belum aktif. Periksa: journalctl -u $SERVICE_NAME -n 100 --no-pager"
+  echo "Service gagal aktif. Memulihkan file sebelumnya..."
+  if [[ -f "$BACKUP" ]]; then
+    install -o root -g root -m 0750 "$BACKUP" "$APP_DIR/bot.py"
+    systemctl restart "$SERVICE_NAME" || true
+  fi
+  journalctl -u "$SERVICE_NAME" -n 80 --no-pager || true
   exit 1
 fi

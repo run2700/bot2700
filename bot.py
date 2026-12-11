@@ -119,6 +119,28 @@ def get_vehicle_and_powercut(imei: str):
         conn.close()
 
 
+def get_latest_position(imei: str):
+    """Return the newest valid Traccar GPS fix for the requested device."""
+    conn = pymysql.connect(**DB_CONFIG)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                """SELECT p.fixtime, p.latitude, p.longitude, p.speed, p.address
+                   FROM tc_devices d
+                   JOIN tc_positions p ON p.deviceid = d.id
+                   WHERE d.uniqueid = %s
+                     AND p.valid = 1
+                     AND p.latitude IS NOT NULL AND p.longitude IS NOT NULL
+                     AND p.latitude <> 0 AND p.longitude <> 0
+                   ORDER BY p.fixtime DESC, p.id DESC
+                   LIMIT 1""",
+                (imei,),
+            )
+            return cur.fetchone()
+    finally:
+        conn.close()
+
+
 def split_vehicle_name(name):
     """Extract a likely Indonesian plate suffix from tc_devices.name."""
     clean = str(name or '').strip()
@@ -176,11 +198,12 @@ def locate_cell(row):
 
     payload = {
         'token': UNWIRED_API_TOKEN,
-        'radio': 'gsm',
+        'radio': str(row.get('radio') or 'gsm').strip().lower(),
         'mcc': _as_int(row.get('mcc'), 'MCC'),
         'mnc': _as_int(row.get('mnc'), 'MNC'),
         'cells': [cell],
         'address': 1,
+        'accept-language': 'id',
     }
     body = json.dumps(payload).encode('utf-8')
     request = urllib.request.Request(
@@ -241,13 +264,15 @@ def format_location(row):
         lat_f, lon_f = float(lat), float(lon)
         accuracy = result.get('accuracy')
         accuracy_text = f'{int(float(accuracy))} meter' if accuracy is not None else 'Tidak tersedia'
+        fallback = result.get('fallback')
+        confidence_text = f'\nJenis estimasi: fallback ({fallback})' if fallback else '\nJenis estimasi: hasil cell tower'
         address = str(result.get('address') or 'Alamat tidak tersedia')
         maps = f'https://www.google.com/maps?q={lat_f},{lon_f}'
         return (
             '📍 HASIL LOKASI BTS\n'
             f'Latitude: {lat_f:.6f}\n'
             f'Longitude: {lon_f:.6f}\n'
-            f'Akurasi: {accuracy_text}\n'
+            f'Akurasi: {accuracy_text}{confidence_text}\n'
             f'Alamat: {address}\n'
             f'🗺️ Google Maps: {maps}'
         )
@@ -355,16 +380,34 @@ def extract_imei_from_photo(image_bytes: bytes):
     return None
 
 
+def format_gps_position(position):
+    """Format the actual last GPS fix from Traccar, distinct from BTS estimate."""
+    if not position:
+        return '🛰️ GPS perangkat: belum ada titik GPS valid di database Traccar.'
+    lat, lon = float(position['latitude']), float(position['longitude'])
+    when = position.get('fixtime') or 'Tidak tersedia'
+    address = position.get('address') or 'Alamat belum tersedia di Traccar'
+    maps = f'https://www.google.com/maps?q={lat:.6f},{lon:.6f}'
+    speed = position.get('speed')
+    speed_text = f"\nKecepatan: {float(speed):.1f} knot" if speed is not None else ''
+    return (
+        '🛰️ GPS PERANGKAT (data GPS Traccar)\n'
+        f'Waktu: {when}\nLatitude: {lat:.6f}\nLongitude: {lon:.6f}'
+        f'{speed_text}\nAlamat: {address}\nPeta GPS: {maps}'
+    )
+
+
 async def run_imei_check(message, imei: str, mode: str = 'gps'):
     if mode == 'bts':
         status_msg = await message.reply_text(f'Mencari data lokasi BTS untuk IMEI {imei}...')
         try:
             device, power_event = await asyncio.to_thread(get_vehicle_and_powercut, imei)
+            gps_position = await asyncio.to_thread(get_latest_position, imei)
             rows = await asyncio.to_thread(lookup, imei)
             if not rows:
                 await status_msg.edit_text(
                     f'📍 CEK LOKASI IMEI\n{vehicle_header(imei, device)}\n'
-                    f'{powercut_text(power_event)}\nData CELL ID/LAC belum tersedia.'
+                    f'{powercut_text(power_event)}\n{format_gps_position(gps_position)}\nData CELL ID/LAC belum tersedia.'
                 )
                 return
             row = rows[0]
@@ -373,7 +416,8 @@ async def run_imei_check(message, imei: str, mode: str = 'gps'):
                 f'📍 CEK LOKASI IMEI\n{vehicle_header(imei, device)}\nWaktu: {row.get("fixtime")}\n'
                 f'CELL ID: {row.get("cell_id")}\nLAC: {row.get("lac")}\n'
                 f'MCC: {row.get("mcc")}\nMNC: {row.get("mnc")}\n'
-                f'Signal: {row.get("signal_strength")} dBm\n{powercut_text(power_event)}\n\n{location_text}'
+                f'Radio: {row.get("radio")}\nSignal: {row.get("signal_strength")} dBm\n'
+                f'{format_gps_position(gps_position)}\n{powercut_text(power_event)}\n\n{location_text}'
             )
             await status_msg.edit_text(result[:3900], disable_web_page_preview=True)
         except Exception:
@@ -415,7 +459,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await deny(update)
     await update.effective_message.reply_text(
         'Selamat datang. Silakan pilih menu:\n\n'
-        '📍 CEK LOKASI IMEI — menampilkan CELL ID, LAC, MCC, MNC, signal, dan perkiraan lokasi BTS.\n'
+        '📍 CEK LOKASI IMEI — menampilkan identitas kendaraan, IMEI, CELL ID/LAC, estimasi lokasi BTS, serta titik GPS terakhir dari Traccar.\n'
         '📡 CEK STATUS GPS — kirim IMEI manual atau foto barcode untuk memeriksa status GPS dan log terbaru.',
         reply_markup=MENU,
     )
@@ -430,6 +474,26 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         'Log dibaca satu kali sampai selesai dan maksimal 5 baris terbaru yang cocok akan ditampilkan.',
         reply_markup=MENU,
     )
+
+
+async def lokasi_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not authorized(update):
+        return await deny(update)
+    if not context.args or not re.fullmatch(r'\d{14,16}', context.args[0].strip()):
+        context.user_data['imei_mode'] = 'bts'
+        await update.effective_message.reply_text('Kirim IMEI 14–16 digit untuk melihat CELL ID, lokasi BTS, identitas kendaraan, dan titik GPS terakhir.')
+        return
+    await run_imei_check(update.effective_message, context.args[0].strip(), 'bts')
+
+
+async def gps_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not authorized(update):
+        return await deny(update)
+    if not context.args or not re.fullmatch(r'\d{14,16}', context.args[0].strip()):
+        context.user_data['imei_mode'] = 'gps'
+        await update.effective_message.reply_text('Kirim IMEI 14–16 digit atau foto barcode untuk memeriksa status GPS.')
+        return
+    await run_imei_check(update.effective_message, context.args[0].strip(), 'gps')
 
 
 async def cek(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -492,7 +556,7 @@ async def photo_imei(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
         await notice.edit_text(f'Barcode terbaca. IMEI: {imei}\nMemulai pengecekan GPS...')
-        await run_imei_check(message, imei, 'gps')
+        await run_imei_check(message, imei, context.user_data.get('imei_mode', 'gps'))
     except Exception:
         log.exception('Gagal membaca foto barcode')
         await notice.edit_text('Foto gagal diproses. Coba foto yang lebih jelas atau ketik IMEI manual.')
@@ -505,6 +569,8 @@ def main():
     app.add_handler(CommandHandler('start', start))
     app.add_handler(CommandHandler('help', help_cmd))
     app.add_handler(CommandHandler('cek', cek))
+    app.add_handler(CommandHandler('lokasi', lokasi_cmd))
+    app.add_handler(CommandHandler('gps', gps_cmd))
     app.add_handler(MessageHandler(filters.PHOTO, photo_imei))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_input))
     log.info('Layanan bot mulai berjalan.')

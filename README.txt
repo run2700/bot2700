@@ -1,39 +1,68 @@
-UPDATE BOT TELEGRAM IMEI + CEK GPS + FOTO BARCODE
+BOT TELEGRAM IMEI — CEK LOKASI BTS + CEK STATUS GPS
 
-FITUR
-1. Menu 📍 CEK LOKASI IMEI: masukkan IMEI untuk menampilkan CELL ID, LAC, MCC, MNC, signal, dan perkiraan lokasi BTS.
-2. Menu 📡 CEK STATUS GPS: masukkan IMEI manual atau kirim foto barcode.
-3. Foto barcode dipindai otomatis untuk mengambil IMEI, lalu bot menjalankan pemeriksaan GPS.
-4. Membaca maksimal 5 baris log terbaru yang memuat IMEI dari TRACKER_LOG_PATH.
-5. Menampilkan deviceOnline/deviceOffline jika tercatat, waktu, koordinat lat/lon, dan link Google Maps.
-6. Pembacaan log bersifat sekali baca (snapshot), menunggu proses baca selesai, lalu berhenti; tidak mengikuti log secara terus-menerus.
+PEMBEDA MENU
+1. 📍 CEK LOKASI IMEI
+   - Nama kendaraan dan nomor polisi dari nama perangkat Traccar.
+   - IMEI.
+   - CELL ID, LAC/TAC, MCC, MNC, jenis radio, signal, dan waktu data sel.
+   - Perkiraan lokasi BTS dari Unwired Labs API: latitude, longitude, alamat,
+     akurasi, penanda fallback bila hasil menggunakan fallback, dan Google Maps.
+   - Titik GPS perangkat terakhir yang valid dari tabel tc_positions: waktu,
+     koordinat, alamat, kecepatan, dan Google Maps.
+   CATATAN: lokasi BTS adalah estimasi jaringan; titik GPS adalah data GPS
+   perangkat yang dikirim ke Traccar. Keduanya ditampilkan terpisah.
 
-CARA UPDATE SERVER LAMA
-1. Ekstrak ZIP.
-2. Masuk ke folder bot2700-updated.
-3. Jalankan: sudo bash update_imei_bot.sh
-4. Script membuat backup bot.py, memasang dependensi barcode, mempertahankan konfigurasi .env, lalu restart imei-bot.
-5. Tes Telegram: /start, lalu pilih menu. Untuk tes langsung status GPS bisa gunakan /cek 862667086601476 atau kirim foto barcode.
+2. 📡 CEK STATUS GPS
+   - Status ONLINE/OFFLINE dari event log Traccar jika tersedia.
+   - Posisi GPS terakhir dari log, waktu pembaruan, dan link Google Maps.
+   - Status posisi aktif/lama mengikuti GPS_ACTIVE_MINUTES.
+   - Dapat menerima IMEI manual atau foto barcode. Foto akan mengikuti menu
+     yang sedang dipilih (CEK LOKASI atau CEK STATUS GPS).
+
+PERINTAH TELEGRAM
+/start
+/lokasi                  lalu kirim IMEI
+/lokasi 869343041261995   cek lokasi langsung
+/gps                     lalu kirim IMEI atau foto barcode
+/gps 869343041261995      cek status GPS langsung
+/cek 869343041261995      alias lama untuk cek status GPS
+
+UPDATE VPS DARI GITHUB (TANPA EKSTRAK ZIP)
+Jalankan satu perintah ini di VPS sebagai user sudo:
+curl -fsSL https://raw.githubusercontent.com/run2700/bot2700/main/update_imei_bot.sh | sudo bash
+
+Script mengunduh bot.py terbaru dari branch main, memeriksa sintaks Python,
+backup bot.py lama, memperbarui dependensi, mempertahankan seluruh isi .env,
+dan restart service imei-bot. Script hanya untuk instalasi lama di
+/opt/imei-bot yang sudah memiliki .env dan virtualenv.
 
 KONFIGURASI .env
+UNWIRED_API_TOKEN=ISI_API_KEY_UNWIRED_LABS
+UNWIRED_API_URL=https://ap1.unwiredlabs.com/v2/process
 TRACKER_LOG_PATH=/opt/traccar/logs/tracker-server.log
 GPS_ACTIVE_MINUTES=10
 
-TRACKER_LOG_PATH harus menunjuk ke file tracker-server.log yang benar.
-GPS_ACTIVE_MINUTES adalah batas umur posisi terakhir agar disebut GPS AKTIF. Default 10 menit.
-Jika lokasi log berbeda, edit nilai TRACKER_LOG_PATH di /opt/imei-bot/.env lalu restart:
+UNWIRED_API_TOKEN harus diisi sendiri dengan API key akun Unwired Labs.
+Token disimpan di VPS dalam .env dan jangan dimasukkan ke GitHub.
+Untuk region Asia Pasifik, endpoint ap1 digunakan. Sesuaikan dengan region
+akun/API yang dipakai. Bot mengirim radio type sesuai data Traccar; jangan
+mengubah semua jaringan menjadi GSM bila perangkat memakai LTE/UMTS.
+
+Jika mengubah .env secara manual:
+chmod 600 /opt/imei-bot/.env
 systemctl restart imei-bot
 
-CATATAN STATUS
-- GPS AKTIF berarti ada baris posisi GPS terbaru dalam rentang GPS_ACTIVE_MINUTES.
-- Koneksi Traccar ONLINE/OFFLINE dibaca dari event deviceOnline/deviceOffline jika muncul dalam 5 baris terbaru.
-- Tidak ada baris log bukan bukti pasti perangkat rusak; bisa berarti belum mengirim data, file log berbeda, atau akses file ditolak.
-- Lima baris adalah lima baris log terakhir yang cocok dengan IMEI, bukan lima baris keseluruhan file.
-- Data BTS adalah estimasi lokasi BTS dan berbeda dari koordinat GPS perangkat. Kata teknis nama server tidak ditampilkan dalam percakapan bot.
+CEK SERVICE
+systemctl status imei-bot
+journalctl -u imei-bot -n 80 --no-pager
 
-BARCODE
-- Gunakan foto dekat, fokus, cukup cahaya, dan seluruh barcode terlihat.
-- Foto contoh yang disertakan tampak agak buram; pembacaan barcode dari foto itu tidak dapat dijamin. Jika gagal, kirim IMEI manual dengan /cek NOMOR_IMEI.
-- Bot hanya merespons pengguna Telegram yang ada di ALLOWED_USERS.
-
-Keamanan: gunakan hanya pada perangkat yang Anda miliki atau memiliki izin untuk memeriksanya.
+CATATAN
+- Hasil CELL ID membutuhkan data network.cellTowers yang tersimpan pada
+  tc_positions.network. Jika data tersebut kosong, lokasi BTS tidak bisa
+  dihitung dari IMEI saja.
+- Titik GPS langsung membutuhkan posisi valid di tc_positions.
+- GPS ACTIVE/STALE di menu status GPS berdasarkan log yang terbaca.
+- Pastikan TRACKER_LOG_PATH menunjuk ke log Traccar yang benar dan service
+  memiliki izin membacanya.
+- Gunakan hanya untuk kendaraan/perangkat milik sendiri atau yang Anda
+  punya izin untuk melacaknya.
