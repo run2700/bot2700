@@ -14,7 +14,7 @@ from datetime import datetime
 
 import pymysql
 from dotenv import load_dotenv
-from telegram import Update
+from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 from PIL import Image
 import zxingcpp
@@ -198,7 +198,7 @@ def format_location(row):
 
 
 def read_latest_gps_logs(imei: str, limit: int = 5):
-    """Read only the newest matching log lines; wait for grep/tail pipeline to finish."""
+    """Read a finite snapshot of the log and return at most five newest matching lines."""
     try:
         # Read a bounded tail of the log to avoid loading a potentially huge file.
         with open(TRACKER_LOG_PATH, 'rb') as f:
@@ -207,12 +207,12 @@ def read_latest_gps_logs(imei: str, limit: int = 5):
             f.seek(max(0, size - LOG_SCAN_BYTES))
             chunk = f.read().decode('utf-8', errors='replace')
     except FileNotFoundError:
-        return [], 'File log Traccar tidak ditemukan.'
+        return [], 'File log GPS tidak ditemukan.'
     except PermissionError:
-        return [], 'Bot tidak memiliki izin membaca log Traccar.'
+        return [], 'Bot tidak memiliki izin membaca file log GPS.'
     except OSError as exc:
-        log.warning('Tidak bisa membaca log Traccar: %s', exc)
-        return [], 'Log Traccar gagal dibaca.'
+        log.warning('Tidak bisa membaca file log GPS: %s', exc)
+        return [], 'Log GPS gagal dibaca.'
 
     # Match the IMEI as a complete digit sequence, not as part of another number.
     matching = [
@@ -269,9 +269,9 @@ def gps_log_report(imei: str) -> str:
             status = 'ADA DATA POSISI (waktu tidak dapat dibaca)'
 
     if online_state:
-        extra += f'\nKoneksi Traccar: {online_state[0]}'
+        extra += f'\nKoneksi perangkat: {online_state[0]}'
     else:
-        extra += '\nKoneksi Traccar: belum ada event online/offline pada 5 baris terbaru'
+        extra += '\nKoneksi perangkat: belum ada event online/offline pada 5 baris terbaru'
 
     # Limit the raw diagnostic output to the five newest matching lines.
     raw = '\n'.join(lines)
@@ -292,34 +292,38 @@ def extract_imei_from_photo(image_bytes: bytes):
     return None
 
 
-async def run_imei_check(message, imei: str):
-    status_msg = await message.reply_text(
-        f'Membaca log Traccar untuk IMEI {imei}...'
-    )
-    try:
-        # This completes before a reply is sent; only the five newest matching lines are returned.
-        gps_text = await asyncio.to_thread(gps_log_report, imei)
-        await status_msg.edit_text(gps_text, disable_web_page_preview=True)
-
-        # Keep the existing BTS lookup feature and append its result when available.
+async def run_imei_check(message, imei: str, mode: str = 'gps'):
+    if mode == 'bts':
+        status_msg = await message.reply_text(f'Mencari data lokasi BTS untuk IMEI {imei}...')
         try:
             rows = await asyncio.to_thread(lookup, imei)
-            if rows:
-                row = rows[0]
-                location_text = await asyncio.to_thread(format_location, row)
-                bts_text = (
-                    f'\n\nDATA BTS TERBARU\n'
-                    f'IMEI: {row.get("imei")}\nWaktu: {row.get("fixtime")}\n'
-                    f'CELL ID: {row.get("cell_id")}\nLAC: {row.get("lac")}\n'
-                    f'MCC: {row.get("mcc")}\nMNC: {row.get("mnc")}\n'
-                    f'Signal: {row.get("signal_strength")} dBm\n\n{location_text}'
+            if not rows:
+                await status_msg.edit_text(
+                    f'📍 CEK LOKASI IMEI\nIMEI: {imei}\nData CELL ID/LAC belum tersedia.'
                 )
-                await message.reply_text(bts_text[:3900], disable_web_page_preview=True)
+                return
+            row = rows[0]
+            location_text = await asyncio.to_thread(format_location, row)
+            result = (
+                f'📍 CEK LOKASI IMEI\nIMEI: {row.get("imei")}\nWaktu: {row.get("fixtime")}\n'
+                f'CELL ID: {row.get("cell_id")}\nLAC: {row.get("lac")}\n'
+                f'MCC: {row.get("mcc")}\nMNC: {row.get("mnc")}\n'
+                f'Signal: {row.get("signal_strength")} dBm\n\n{location_text}'
+            )
+            await status_msg.edit_text(result[:3900], disable_web_page_preview=True)
         except Exception:
-            log.exception('BTS lookup gagal untuk IMEI %s', imei)
+            log.exception('Pencarian lokasi BTS gagal untuk IMEI %s', imei)
+            await status_msg.edit_text('Gagal mencari lokasi BTS. Periksa koneksi database dan konfigurasi API.')
+        return
+
+    status_msg = await message.reply_text(f'Memeriksa status GPS untuk IMEI {imei}...')
+    try:
+        # Read a finite log snapshot; the read finishes before the report is sent.
+        gps_text = await asyncio.to_thread(gps_log_report, imei)
+        await status_msg.edit_text(gps_text, disable_web_page_preview=True)
     except Exception:
         log.exception('Pengecekan GPS gagal')
-        await status_msg.edit_text('Gagal memeriksa log GPS. Periksa konfigurasi dan log service bot.')
+        await status_msg.edit_text('Gagal memeriksa log GPS. Periksa konfigurasi dan izin baca file log.')
 
 
 def authorized(update: Update) -> bool:
@@ -333,15 +337,21 @@ async def deny(update: Update):
         )
 
 
+MENU = ReplyKeyboardMarkup(
+    [[KeyboardButton('📍 CEK LOKASI IMEI')], [KeyboardButton('📡 CEK STATUS GPS')]],
+    resize_keyboard=True,
+    is_persistent=True,
+)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update):
         return await deny(update)
     await update.effective_message.reply_text(
-        'IMEI / GPS Traccar Bot\n\n'
-        'Cara cek:\n'
-        '/cek 862667086601476 (IMEI manual)\n'
-        'Atau kirim foto barcode perangkat GPS.\n\n'
-        'Bot menampilkan status dari log Traccar dan maksimal 5 baris log terbaru.'
+        'Selamat datang. Silakan pilih menu:\n\n'
+        '📍 CEK LOKASI IMEI — menampilkan CELL ID, LAC, MCC, MNC, signal, dan perkiraan lokasi BTS.\n'
+        '📡 CEK STATUS GPS — kirim IMEI manual atau foto barcode untuk memeriksa status GPS dan log terbaru.',
+        reply_markup=MENU,
     )
 
 
@@ -349,10 +359,10 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update):
         return await deny(update)
     await update.effective_message.reply_text(
-        'Metode 1: /cek NOMOR_IMEI\n'
-        'Contoh: /cek 862667086601476\n\n'
-        'Metode 2: kirim foto barcode IMEI perangkat GPS.\n\n'
-        'Bot membaca maksimal 5 baris log terbaru yang cocok dengan IMEI. Status GPS aktif ditentukan dari waktu posisi terakhir (batas default 10 menit). Data BTS tetap dicari dari database Traccar jika tersedia.'
+        'Pilih CEK LOKASI IMEI atau CEK STATUS GPS.\n'
+        'Untuk status GPS, Anda dapat mengetik IMEI 14–16 digit atau mengirim foto barcode.\n'
+        'Log dibaca satu kali sampai selesai dan maksimal 5 baris terbaru yang cocok akan ditampilkan.',
+        reply_markup=MENU,
     )
 
 
@@ -360,13 +370,37 @@ async def cek(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update):
         return await deny(update)
     if not context.args:
-        await update.effective_message.reply_text('Format: /cek NOMOR_IMEI')
+        context.user_data['imei_mode'] = 'gps'
+        await update.effective_message.reply_text('Kirim IMEI 14–16 digit atau foto barcode GPS.')
         return
     imei = context.args[0].strip()
     if not re.fullmatch(r'\d{14,16}', imei):
         await update.effective_message.reply_text('IMEI harus 14–16 digit angka.')
         return
-    await run_imei_check(update.effective_message, imei)
+    await run_imei_check(update.effective_message, imei, 'gps')
+
+
+async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not authorized(update):
+        return await deny(update)
+    message = update.effective_message
+    value = (message.text or '').strip()
+    if value == '📍 CEK LOKASI IMEI':
+        context.user_data['imei_mode'] = 'bts'
+        await message.reply_text('Kirim IMEI 14–16 digit untuk mencari CELL ID dan lokasi BTS.')
+        return
+    if value == '📡 CEK STATUS GPS':
+        context.user_data['imei_mode'] = 'gps'
+        await message.reply_text('Kirim IMEI 14–16 digit atau foto barcode GPS.')
+        return
+    mode = context.user_data.get('imei_mode')
+    if re.fullmatch(r'\d{14,16}', value):
+        if not mode:
+            await message.reply_text('Pilih menu CEK LOKASI IMEI atau CEK STATUS GPS terlebih dahulu.', reply_markup=MENU)
+            return
+        await run_imei_check(message, value, mode)
+        return
+    await message.reply_text('Pilih salah satu menu atau kirim IMEI 14–16 digit.', reply_markup=MENU)
 
 
 async def photo_imei(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -388,17 +422,14 @@ async def photo_imei(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not imei:
             await notice.edit_text(
                 'Barcode/IMEI belum terbaca. Coba foto lebih dekat, fokus, terang, '
-                'dan pastikan seluruh barcode serta angka di bawahnya terlihat. '
-                'Atau kirim IMEI manual dengan /cek NOMOR_IMEI.'
+                'dan pastikan seluruh barcode serta angka di bawahnya terlihat. Atau ketik IMEI manual.'
             )
             return
-        await notice.edit_text(f'Barcode terbaca. IMEI: {imei}\nMemulai pengecekan...')
-        await run_imei_check(message, imei)
+        await notice.edit_text(f'Barcode terbaca. IMEI: {imei}\nMemulai pengecekan GPS...')
+        await run_imei_check(message, imei, 'gps')
     except Exception:
         log.exception('Gagal membaca foto barcode')
-        await notice.edit_text(
-            'Foto gagal diproses. Pastikan foto jelas dan coba lagi, atau gunakan /cek NOMOR_IMEI.'
-        )
+        await notice.edit_text('Foto gagal diproses. Coba foto yang lebih jelas atau ketik IMEI manual.')
 
 
 def main():
@@ -409,7 +440,8 @@ def main():
     app.add_handler(CommandHandler('help', help_cmd))
     app.add_handler(CommandHandler('cek', cek))
     app.add_handler(MessageHandler(filters.PHOTO, photo_imei))
-    log.info('Bot mulai polling.')
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_input))
+    log.info('Layanan bot mulai berjalan.')
     app.run_polling()
 
 

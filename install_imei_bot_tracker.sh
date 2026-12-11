@@ -12,6 +12,11 @@ if [[ "${EUID}" -ne 0 ]]; then
   echo "Jalankan sebagai root: sudo bash $0"
   exit 1
 fi
+if [[ -f "/opt/imei-bot/.env" ]]; then
+  echo "Konfigurasi lama ditemukan. Jangan gunakan installer baru karena dapat mengganti token dan database."
+  echo "Gunakan update_imei_bot.sh untuk memperbarui bot tanpa menghapus konfigurasi."
+  exit 1
+fi
 
 echo "== 1/7 Memasang dependensi sistem =="
 export DEBIAN_FRONTEND=noninteractive
