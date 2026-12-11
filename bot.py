@@ -7,6 +7,7 @@ import subprocess
 import logging
 import os
 import re
+import sqlite3
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -44,9 +45,66 @@ TRACKER_LOG_PATH = os.getenv('TRACKER_LOG_PATH', '/opt/traccar/logs/tracker-serv
 GPS_ACTIVE_MINUTES = int(os.getenv('GPS_ACTIVE_MINUTES', '10'))
 LOG_SCAN_BYTES = int(os.getenv('LOG_SCAN_BYTES', str(2 * 1024 * 1024)))
 
-ALLOWED_USERS = {
+# Admin utama diambil dari .env. Hanya admin utama yang boleh mengelola user.
+ADMIN_USERS = {
     int(x.strip()) for x in os.getenv('ALLOWED_USERS', '').split(',') if x.strip()
 }
+USER_DB_PATH = os.getenv('USER_DB_PATH', '/opt/imei-bot/users.sqlite3')
+
+
+def init_user_db():
+    os.makedirs(os.path.dirname(USER_DB_PATH) or '.', exist_ok=True)
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        conn.execute('''CREATE TABLE IF NOT EXISTS allowed_users (
+            user_id INTEGER PRIMARY KEY, full_name TEXT, username TEXT,
+            added_by INTEGER, added_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS access_requests (
+            user_id INTEGER PRIMARY KEY, full_name TEXT, username TEXT,
+            chat_id INTEGER, requested_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )''')
+        conn.commit()
+
+
+def is_allowed_user(user_id):
+    if user_id in ADMIN_USERS:
+        return True
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        return conn.execute('SELECT 1 FROM allowed_users WHERE user_id=?', (user_id,)).fetchone() is not None
+
+
+def record_access_request(user, chat_id):
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        cur = conn.execute(
+            '''INSERT OR IGNORE INTO access_requests(user_id, full_name, username, chat_id)
+               VALUES (?, ?, ?, ?)''',
+            (user.id, user.full_name, user.username or '', chat_id),
+        )
+        conn.commit()
+        return cur.rowcount == 1
+
+
+def grant_user(user_id, admin_id):
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        pending = conn.execute(
+            'SELECT full_name, username FROM access_requests WHERE user_id=?', (user_id,)
+        ).fetchone()
+        name, username = pending if pending else ('Ditambahkan admin', '')
+        conn.execute(
+            '''INSERT OR REPLACE INTO allowed_users(user_id, full_name, username, added_by)
+               VALUES (?, ?, ?, ?)''', (user_id, name, username, admin_id)
+        )
+        conn.execute('DELETE FROM access_requests WHERE user_id=?', (user_id,))
+        conn.commit()
+
+
+def revoke_user(user_id):
+    if user_id in ADMIN_USERS:
+        return False
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        cur = conn.execute('DELETE FROM allowed_users WHERE user_id=?', (user_id,))
+        conn.commit()
+        return cur.rowcount > 0
 
 # Query uses the Traccar network.cellTowers[0] structure used by the original bot.
 SQL = """
@@ -549,14 +607,92 @@ async def run_imei_check(message, imei: str, mode: str = 'gps'):
 
 
 def authorized(update: Update) -> bool:
-    return bool(update.effective_user and update.effective_user.id in ALLOWED_USERS)
+    return bool(update.effective_user and is_allowed_user(update.effective_user.id))
 
 
 async def deny(update: Update):
-    if update.effective_message:
-        await update.effective_message.reply_text(
-            'Akses ditolak. Bot ini dibatasi untuk pengguna yang diizinkan.'
+    user = update.effective_user
+    message = update.effective_message
+    if not user or not message:
+        return
+    is_new = record_access_request(user, update.effective_chat.id if update.effective_chat else 0)
+    await message.reply_text(
+        '⛔ Akses belum diberikan. Permintaan akses Anda sudah dicatat dan menunggu persetujuan admin.\n'
+        f'ID Telegram Anda: {user.id}\n'
+        'Admin dapat menyetujui dengan perintah /approve ' + str(user.id)
+    )
+    if is_new and update.effective_chat:
+        # Permintaan diumumkan di chat tempat user meminta akses agar admin dapat menindaklanjuti.
+        await message.reply_text(
+            '🔔 PERMINTAAN AKSES BARU\n'
+            f'Nama: {user.full_name}\n'
+            f'Username: @{user.username if user.username else "-"}\n'
+            f'ID Telegram: {user.id}\n'
+            f'Setujui: /approve {user.id}'
         )
+
+
+async def admin_denied(update: Update):
+    await update.effective_message.reply_text('Perintah ini khusus admin utama bot.')
+
+
+def is_admin(update: Update):
+    return bool(update.effective_user and update.effective_user.id in ADMIN_USERS)
+
+
+async def approve_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return await admin_denied(update)
+    if not context.args or not context.args[0].isdigit():
+        return await update.effective_message.reply_text('Format: /approve ID_TELEGRAM')
+    uid = int(context.args[0])
+    grant_user(uid, update.effective_user.id)
+    await update.effective_message.reply_text(f'✅ User {uid} sekarang sudah diizinkan menggunakan bot.')
+
+
+async def adduser_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return await admin_denied(update)
+    if not context.args or not context.args[0].isdigit():
+        return await update.effective_message.reply_text('Format: /adduser ID_TELEGRAM')
+    uid = int(context.args[0])
+    grant_user(uid, update.effective_user.id)
+    await update.effective_message.reply_text(f'✅ User {uid} berhasil ditambahkan.')
+
+
+async def removeuser_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return await admin_denied(update)
+    if not context.args or not context.args[0].isdigit():
+        return await update.effective_message.reply_text('Format: /removeuser ID_TELEGRAM')
+    uid = int(context.args[0])
+    if revoke_user(uid):
+        await update.effective_message.reply_text(f'🗑️ Akses user {uid} berhasil dihapus.')
+    else:
+        await update.effective_message.reply_text('User tidak ditemukan atau merupakan admin utama.')
+
+
+async def users_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return await admin_denied(update)
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        rows = conn.execute('SELECT user_id, full_name, username FROM allowed_users ORDER BY added_at').fetchall()
+    lines = [f'{uid} — {name}' + (f' (@{uname})' if uname else '') for uid, name, uname in rows]
+    await update.effective_message.reply_text(
+        '👥 DAFTAR USER TAMBAHAN\n' + ('\n'.join(lines) if lines else 'Belum ada user tambahan.')
+        + '\nAdmin utama dari .env: ' + ', '.join(map(str, sorted(ADMIN_USERS)))
+    )
+
+
+async def pending_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return await admin_denied(update)
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        rows = conn.execute('SELECT user_id, full_name, username FROM access_requests ORDER BY requested_at').fetchall()
+    lines = [f'{uid} — {name}' + (f' (@{uname})' if uname else '') + f'\nSetujui: /approve {uid}' for uid, name, uname in rows]
+    await update.effective_message.reply_text(
+        '📨 PERMINTAAN AKSES MENUNGGU\n' + ('\n\n'.join(lines) if lines else 'Tidak ada permintaan tertunda.')
+    )
 
 
 MENU = ReplyKeyboardMarkup(
@@ -676,10 +812,16 @@ async def photo_imei(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
-    if not ALLOWED_USERS:
-        raise RuntimeError('ALLOWED_USERS kosong; isi ID Telegram yang diizinkan.')
+    if not ADMIN_USERS:
+        raise RuntimeError('ALLOWED_USERS kosong; isi ID Telegram admin utama di .env.')
+    init_user_db()
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler('start', start))
+    app.add_handler(CommandHandler('approve', approve_cmd))
+    app.add_handler(CommandHandler('adduser', adduser_cmd))
+    app.add_handler(CommandHandler('removeuser', removeuser_cmd))
+    app.add_handler(CommandHandler('users', users_cmd))
+    app.add_handler(CommandHandler('pending', pending_cmd))
     app.add_handler(CommandHandler('help', help_cmd))
     app.add_handler(CommandHandler('cek', cek))
     app.add_handler(CommandHandler('lokasi', lokasi_cmd))
