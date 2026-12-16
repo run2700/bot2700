@@ -32,5 +32,19 @@ Catatan:
 - URL API Traccar yang dipakai installer mengikuti `TRACCAR_API_URL` di `.env`; verifikasi jalur reverse proxy sebelum mengandalkan login.
 
 
-## Notifikasi alarm Telegram
-Menu NOTIFIKASI ALARM dapat diaktifkan/nonaktifkan per pengguna. Bot memeriksa event baru Power Cut Off, baterai lemah, geofence masuk/keluar, dan alarm lain yang tercatat di database. Pengiriman dibatasi pada kendaraan yang diizinkan untuk akun pengguna. Pemeriksaan berjalan berkala (default 15 detik; dapat diatur dengan ALARM_POLL_SECONDS).
+### Login akun kendaraan
+Bot mengikuti alur akses yang digunakan `api.php`: membuka `TRACCAR_GATE_PATH` untuk mengambil cookie `pintu_rahasia`, lalu memanggil endpoint API di root domain (`/api/session`, `/api/devices`) dengan cookie tersebut. `TRACCAR_URL` dipakai untuk menentukan domain dan jalur akses awal. Jangan menaruh password akun di file kode atau membagikannya.
+
+
+## Notifikasi alarm pilihan pengguna
+
+Tekan tombol **NOTIFIKASI ALARM** di menu Telegram. Setiap jenis alarm bisa diaktifkan atau dimatikan sendiri-sendiri:
+- Power Cut Off
+- Baterai Low
+- GPS Offline (perangkat offline)
+- Geofence Masuk
+- Geofence Keluar
+
+Semua pilihan awalnya mati. Tombol **AKTIFKAN SEMUA** dan **MATIKAN SEMUA** tersedia. Bot memeriksa event baru setiap 15 detik dan hanya mengirim event untuk kendaraan yang terlihat pada akun pengguna yang sedang login. Event lama sebelum bot mulai tidak dikirim ulang.
+
+Catatan: nama dan jenis event yang diterima mengikuti event yang benar-benar tercatat pada database perangkat. GPS Offline berarti event perangkat offline, bukan deteksi kualitas sinyal GPS.

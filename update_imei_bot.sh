@@ -15,8 +15,9 @@ BACKUP="$APP_DIR/bot.py.backup.$(date +%Y%m%d-%H%M%S)"
 cp -a "$APP_DIR/bot.py" "$BACKUP"
 install -o root -g root -m 0750 "$TMP/bot.py" "$APP_DIR/bot.py"
 chmod 600 "$APP_DIR/.env"
-if ! grep -q '^TRACCAR_API_URL=' "$APP_DIR/.env"; then echo 'TRACCAR_API_URL=https://track.metbwk.my.id/qwe123900/api' >> "$APP_DIR/.env"; fi
+# API root is derived from TRACCAR_URL; the bot obtains the gate cookie before every API call.
 if ! grep -q '^TRACCAR_URL=' "$APP_DIR/.env"; then echo 'TRACCAR_URL=https://track.metbwk.my.id/qwe123900' >> "$APP_DIR/.env"; fi
+if ! grep -q '^TRACCAR_GATE_PATH=' "$APP_DIR/.env"; then echo 'TRACCAR_GATE_PATH=/qwe123900' >> "$APP_DIR/.env"; fi
 if ! grep -q '^SESSION_FERNET_KEY=' "$APP_DIR/.env"; then
   KEY=$("$APP_DIR/venv/bin/python" -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')
   echo "SESSION_FERNET_KEY=$KEY" >> "$APP_DIR/.env"
