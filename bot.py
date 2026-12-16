@@ -115,7 +115,7 @@ def traccar_login(email, password):
 def traccar_devices(user_id):
     session = get_traccar_session(user_id)
     if not session:
-        raise PermissionError('Belum login Traccar. Gunakan /login email_anda.')
+        raise PermissionError('Belum login akun kendaraan. Gunakan /login email_anda.')
     try:
         raw, _ = traccar_request('/devices', cookie=session[1])
         return json.loads(raw.decode('utf-8'))
@@ -667,7 +667,7 @@ async def run_imei_check(message, imei: str, mode: str = 'gps', user_id=None):
             await message.reply_text('Gagal memeriksa hak akses Traccar. Periksa URL API dan koneksi server.')
             return
         if not allowed:
-            await message.reply_text('⛔ Kendaraan/IMEI tersebut tidak terdaftar pada akun Traccar Anda.')
+            await message.reply_text('⛔ Kendaraan/IMEI tersebut tidak terdaftar pada akun kendaraan Anda.')
             return
     if mode == 'bts':
         status_msg = await message.reply_text(f'Mencari data lokasi BTS untuk IMEI {imei}...')
@@ -807,7 +807,7 @@ async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await update.effective_message.reply_text('Format: /login email_traccar\nSetelah itu bot akan meminta password melalui pesan pribadi.')
     context.user_data['traccar_login_email'] = context.args[0].strip()
     context.user_data['awaiting_traccar_password'] = True
-    await update.effective_message.reply_text('Kirim password Traccar Anda sebagai pesan berikutnya di chat pribadi ini. Pesan password akan dihapus otomatis jika Telegram mengizinkan.')
+    await update.effective_message.reply_text('Kirim password akun kendaraan Anda sebagai pesan berikutnya di chat pribadi ini. Pesan password akan dihapus otomatis jika Telegram mengizinkan.')
 
 
 async def logout_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -856,8 +856,27 @@ def _all_devices_from_db():
         conn.close()
 
 
+def find_device_by_plate(plate):
+    conn = pymysql.connect(**DB_CONFIG)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                'SELECT name, uniqueid FROM tc_devices WHERE UPPER(name) LIKE %s ORDER BY name LIMIT 20',
+                ('%' + plate.upper() + '%',)
+            )
+            return cur.fetchall()
+    finally:
+        conn.close()
+
+
 MENU = ReplyKeyboardMarkup(
-    [[KeyboardButton('📍 CEK LOKASI IMEI')], [KeyboardButton('📡 CEK STATUS GPS')]],
+    [
+        [KeyboardButton('📍 CEK POS'), KeyboardButton('🔢 CEK IMEI')],
+        [KeyboardButton('🚘 CEK PLAT NOMOR'), KeyboardButton('🚗 DAFTAR KENDARAAN')],
+        [KeyboardButton('📡 STATUS GPS'), KeyboardButton('📷 SCAN FOTO IMEI')],
+        [KeyboardButton('🔐 LOGIN AKUN'), KeyboardButton('🚪 LOGOUT')],
+        [KeyboardButton('👤 AKUN SAYA'), KeyboardButton('❓ BANTUAN')],
+    ],
     resize_keyboard=True,
     is_persistent=True,
 )
@@ -867,10 +886,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update):
         return await deny(update)
     await update.effective_message.reply_text(
-        'Selamat datang. Silakan pilih menu:\n\n'
-        'Pengguna: login dengan /login email_anda, lalu lihat kendaraan dengan /kendaraan. Logout: /logout.\n\n'
-        '📍 CEK LOKASI IMEI — menampilkan identitas kendaraan, IMEI, CELL ID/LAC, estimasi lokasi BTS, serta titik GPS terakhir dari Traccar.\n'
-        '📡 CEK STATUS GPS — kirim IMEI manual atau foto barcode untuk memeriksa status GPS dan log terbaru.',
+        'Selamat datang di BOT TRACKER 🚘\\nPilih menu dengan tombol di bawah.\\n\\n'
+        'Untuk melihat posisi dan kendaraan, login terlebih dahulu dengan akun kendaraan Anda. '
+        'Anda hanya dapat melihat kendaraan yang terdaftar pada akun Anda.',
         reply_markup=MENU,
     )
 
@@ -879,7 +897,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update):
         return await deny(update)
     await update.effective_message.reply_text(
-        'Login Traccar: /login email_anda (password diminta terpisah). Daftar kendaraan: /kendaraan. Logout: /logout.\n'
+        'Login akun kendaraan: /login email_anda (password diminta terpisah). Daftar kendaraan: /kendaraan. Logout: /logout.\n'
         'Pilih CEK LOKASI IMEI atau CEK STATUS GPS.\n'
         'Untuk status GPS, Anda dapat mengetik IMEI 14–16 digit atau mengirim foto barcode.\n'
         'Log dibaca satu kali sampai selesai dan maksimal 5 baris terbaru yang cocok akan ditampilkan.',
@@ -936,18 +954,102 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             cookie = await asyncio.to_thread(traccar_login, email, value)
             await asyncio.to_thread(save_traccar_session, update.effective_user.id, email, cookie)
-            await update.effective_chat.send_message('✅ Login Traccar berhasil. Daftar kendaraan Anda dapat dilihat dengan /kendaraan.')
+            await update.effective_chat.send_message('✅ Login akun kendaraan berhasil. Silakan pilih menu kendaraan.')
         except Exception:
-            log.exception('Login Traccar gagal untuk user %s', update.effective_user.id)
+            log.exception('Login akun kendaraan gagal untuk user %s', update.effective_user.id)
             await update.effective_chat.send_message('❌ Login gagal. Periksa email/password, URL API, atau konfigurasi reverse proxy. Coba /login email_anda lagi.')
         return
-    if value == '📍 CEK LOKASI IMEI':
-        context.user_data['imei_mode'] = 'bts'
-        await message.reply_text('Kirim IMEI 14–16 digit untuk mencari CELL ID dan lokasi BTS.')
+    if value == '🔐 LOGIN AKUN':
+        if is_admin(update):
+            await message.reply_text('Admin utama memakai akses admin bot.')
+            return
+        context.user_data['awaiting_traccar_email'] = True
+        await message.reply_text('Kirim email akun kendaraan Anda. Password akan diminta terpisah.')
         return
-    if value == '📡 CEK STATUS GPS':
+    if value == '🚪 LOGOUT':
+        with sqlite3.connect(USER_DB_PATH) as conn:
+            conn.execute('DELETE FROM traccar_sessions WHERE user_id=?', (update.effective_user.id,))
+            conn.commit()
+        await message.reply_text('Anda sudah logout dari Traccar.', reply_markup=MENU)
+        return
+    if value == '👤 AKUN SAYA':
+        session = get_traccar_session(update.effective_user.id)
+        await message.reply_text(
+            ('Login akun kendaraan: ' + session[0]) if session else 'Belum login akun kendaraan. Tekan LOGIN AKUN.',
+            reply_markup=MENU
+        )
+        return
+    if value == '🚗 DAFTAR KENDARAAN':
+        await kendaraan_cmd(update, context)
+        return
+    if value == '❓ BANTUAN':
+        await help_cmd(update, context)
+        return
+    if value == '📍 CEK POS':
+        if not is_admin(update) and not get_traccar_session(update.effective_user.id):
+            await message.reply_text('🔐 Silakan login akun kendaraan terlebih dahulu melalui tombol LOGIN AKUN.')
+            return
+        context.user_data['imei_mode'] = 'bts'
+        await message.reply_text('Masukkan IMEI 14–16 digit kendaraan untuk cek posisi.')
+        return
+    if value == '🔢 CEK IMEI':
+        if not is_admin(update) and not get_traccar_session(update.effective_user.id):
+            await message.reply_text('🔐 Silakan login akun kendaraan terlebih dahulu melalui tombol LOGIN AKUN.')
+            return
         context.user_data['imei_mode'] = 'gps'
-        await message.reply_text('Kirim IMEI 14–16 digit atau foto barcode GPS.')
+        await message.reply_text('Masukkan IMEI 14–16 digit kendaraan.')
+        return
+    if value == '📡 STATUS GPS':
+        if not is_admin(update) and not get_traccar_session(update.effective_user.id):
+            await message.reply_text('🔐 Silakan login akun kendaraan terlebih dahulu melalui tombol LOGIN AKUN.')
+            return
+        context.user_data['imei_mode'] = 'gps'
+        await message.reply_text('Masukkan IMEI 14–16 digit atau kirim foto barcode.')
+        return
+    if value == '🚘 CEK PLAT NOMOR':
+        if not is_admin(update) and not get_traccar_session(update.effective_user.id):
+            await message.reply_text('🔐 Silakan login akun kendaraan terlebih dahulu melalui tombol LOGIN AKUN.')
+            return
+        context.user_data['awaiting_plate'] = True
+        await message.reply_text('Masukkan nomor plat kendaraan, contoh B1234ABC.')
+        return
+    if value == '📷 SCAN FOTO IMEI':
+        if not is_admin(update) and not get_traccar_session(update.effective_user.id):
+            await message.reply_text('🔐 Silakan login akun kendaraan terlebih dahulu melalui tombol LOGIN AKUN.')
+            return
+        context.user_data['imei_mode'] = 'gps'
+        await message.reply_text('Silakan kirim foto barcode atau label IMEI.')
+        return
+    if context.user_data.pop('awaiting_traccar_email', False):
+        if '@' not in value or len(value) > 254:
+            context.user_data['awaiting_traccar_email'] = True
+            await message.reply_text('Email tidak valid. Kirim email Traccar yang benar.')
+            return
+        context.user_data['traccar_login_email'] = value
+        context.user_data['awaiting_traccar_password'] = True
+        await message.reply_text('Sekarang kirim password akun kendaraan Anda. Pesan password akan dihapus otomatis jika Telegram mengizinkan.')
+        return
+    if context.user_data.pop('awaiting_plate', False):
+        try:
+            matches = await asyncio.to_thread(find_device_by_plate, value)
+            if not matches:
+                await message.reply_text('Plat tidak ditemukan di database Traccar.', reply_markup=MENU)
+                return
+            lines = []
+            for d in matches:
+                imei = str(d.get('uniqueid') or '')
+                if not is_admin(update):
+                    try:
+                        if not await asyncio.to_thread(device_allowed, update.effective_user.id, imei):
+                            continue
+                    except Exception:
+                        log.exception('Gagal memeriksa akses kendaraan berdasarkan plat')
+                        continue
+                lines.append(f"• {d.get('name') or '-'} | IMEI: {imei}")
+            await message.reply_text('HASIL CEK PLAT NOMOR\\n' + ('\\n'.join(lines) if lines else 'Tidak ada kendaraan yang diizinkan untuk akun Anda.'), reply_markup=MENU)
+        except Exception:
+            log.exception('Pencarian plat gagal')
+            await message.reply_text('Pencarian plat gagal. Periksa koneksi database.')
         return
     mode = context.user_data.get('imei_mode')
     if re.fullmatch(r'\d{14,16}', value):

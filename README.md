@@ -1,35 +1,32 @@
-# BOT2700 – Telegram IMEI / Traccar / CELL-ID
+# BOT TRACKER Telegram untuk pemantauan kendaraan
 
-## Unggah ke GitHub
-Unggah semua file di folder ini ke root branch `main` repository `run2700/bot2700` (replace file lama setelah membuat backup/commit).
+Menu tombol Telegram:
+- CEK POS (IMEI; menampilkan data GPS terakhir dan CELL-ID/LAC/BTS bila tersedia)
+- CEK IMEI
+- CEK PLAT NOMOR (mencari nama perangkat pada `tc_devices`, lalu memfilter akses akun)
+- DAFTAR KENDARAAN
+- STATUS GPS
+- SCAN FOTO IMEI
+- LOGIN AKUN / LOGOUT / AKUN SAYA / BANTUAN
 
-## Instalasi otomatis baru
-Di VPS Ubuntu/Debian:
+Pengguna biasa harus login menggunakan email dan password akun kendaraan masing-masing. Daftar perangkat yang ditampilkan mengikuti perangkat yang dikembalikan API `/devices` untuk sesi pengguna. Admin utama ditentukan melalui `ALLOWED_USERS` di `.env`.
 
+## Update instalasi lama
+Jangan jalankan `install_auto.sh` pada server yang sudah terpasang. Gunakan:
+```bash
+curl -fsSL https://raw.githubusercontent.com/run2700/bot2700/main/update_imei_bot.sh -o /tmp/update_imei_bot.sh
+bash -n /tmp/update_imei_bot.sh && sudo bash /tmp/update_imei_bot.sh
+```
+
+## Instalasi baru
 ```bash
 curl -fsSL https://raw.githubusercontent.com/run2700/bot2700/main/install_auto.sh | sudo bash
 ```
 
-Installer meminta token Telegram, UnwiredLabs API key (opsional), Telegram ID admin, dan kredensial MariaDB. Rahasia disimpan di `/opt/imei-bot/.env` dengan permission 600. Installer menolak menimpa instalasi lama.
+Setelah mengunggah isi folder ini ke branch `main`, jalankan perintah sesuai kondisi server.
 
-## Update instalasi lama
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/run2700/bot2700/main/update_imei_bot.sh | sudo bash
-```
-
-Update membuat backup `bot.py`, mempertahankan `.env` dan `users.sqlite3`, lalu restart service.
-
-## Fitur yang ada pada build ini
-- Fitur bot lama: pencarian IMEI, Traccar/CELL-ID, OCR/barcode foto, dan manajemen akses Telegram `/pending`, `/approve`, `/adduser`, `/users`, `/removeuser`.
-- Login Traccar per user `/login email`, `/logout`; password diminta terpisah di chat pribadi, sesi cookie dienkripsi.
-- `/kendaraan` menampilkan kendaraan yang diizinkan akun Traccar pengguna.
-- Admin utama (`ALLOWED_USERS`) memakai akses database bot.
-
-## Belum tersedia / belum boleh dianggap aktif
-Alarm push otomatis, geofence push, baterai lemah, pencarian plat yang lengkap, laporan armada penuh, dan cut-off mesin belum diimplementasikan dalam build ini. Cut-off memerlukan dukungan protokol perangkat, pemeriksaan hak akses, konfirmasi dua langkah dan audit log. Jangan mengiklankan fitur tersebut aktif sebelum dikembangkan dan diuji.
-
-## Catatan penting
-- URL API default `https://track.metbwk.my.id/qwe123900/api` adalah asumsi konfigurasi dan harus diuji dari VPS; halaman login web tidak otomatis membuktikan endpoint API berada di jalur tersebut.
-- Admin melihat seluruh data yang tersedia pada database Traccar yang dikonfigurasi. Pastikan akun DB memiliki hak baca yang diperlukan.
-- Jangan mengirim token, API key, atau password ke chat atau memasukkannya ke file publik GitHub.
+Catatan:
+- `CEK POS` memakai data Cell-ID/BTS hanya jika tersedia dan API UnwiredLabs dikonfigurasi; titik GPS perangkat berasal dari Traccar.
+- Pencarian plat menggunakan nama perangkat (`tc_devices.name`). Pastikan nama perangkat di Traccar memuat nomor plat.
+- Kontrol mesin, notifikasi alarm push, geofence, dan riwayat perjalanan belum diaktifkan oleh paket menu ini. Jangan anggap tombol/fitur tersebut sudah berjalan.
+- URL API Traccar yang dipakai installer mengikuti `TRACCAR_API_URL` di `.env`; verifikasi jalur reverse proxy sebelum mengandalkan login.

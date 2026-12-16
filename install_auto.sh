@@ -62,7 +62,7 @@ set -a; source "$APP_DIR/.env"; set +a
 DB_PASSWORD="$DB_PASSWORD" mariadb --connect-timeout=8 -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USER" -p"$DB_PASSWORD" "$DB_NAME" -Nse 'SELECT COUNT(*) FROM tc_devices' >/dev/null
 cat > "/etc/systemd/system/${SERVICE}.service" <<UNIT
 [Unit]
-Description=Telegram Traccar IMEI CELL-ID Bot
+Description=Telegram Traccar Tracker Bot
 Wants=network-online.target
 After=network-online.target mariadb.service
 [Service]
