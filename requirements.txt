@@ -1,0 +1,6 @@
+python-telegram-bot>=20,<23
+PyMySQL>=1.1
+python-dotenv>=1.0
+Pillow>=10
+zxing-cpp>=2.2
+cryptography>=42
