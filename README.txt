@@ -34,3 +34,32 @@ FITUR MANAJEMEN USER (VERSI 3)
 - User tambahan dan permintaan akses disimpan di /opt/imei-bot/users.sqlite3,
   sehingga tetap tersimpan setelah bot restart.
 - User baru TIDAK langsung diberi akses otomatis; harus disetujui admin.
+
+
+FITUR TAMBAHAN - LOGIN TRACCAR PER PENGGUNA (BUILD AWAL)
+------------------------------------------------------
+- User Telegram tetap harus disetujui admin bot (/approve atau /adduser).
+- Setelah disetujui, user login memakai /login email_traccar. Bot meminta password
+  dalam pesan terpisah di chat pribadi dan mencoba menghapus pesan password.
+- Cookie sesi Traccar disimpan terenkripsi di users.sqlite3 memakai SESSION_FERNET_KEY
+  pada /opt/imei-bot/.env. Password Traccar tidak disimpan.
+- /kendaraan menampilkan perangkat yang dikembalikan oleh akun Traccar user.
+- Pengecekan IMEI dari perintah dan foto dibatasi ke perangkat yang terlihat oleh
+  akun Traccar user. Admin utama ALLOWED_USERS dapat melihat semua perangkat DB.
+- /logout menghapus sesi Traccar user.
+- URL default: https://track.metbwk.my.id/qwe123900/api. Jika reverse proxy memakai
+  prefix API berbeda, ubah TRACCAR_API_URL pada .env.
+- INSTALL_UPDATE_LOCAL.sh memperbarui instalasi lama tanpa menimpa .env atau database.
+
+CATATAN PENTING
+---------------
+Build ini merupakan tahap dasar integrasi autentikasi dan pembatasan akses.
+Notifikasi alarm realtime/berkala, geofence push, peringatan baterai lemah, pencarian
+plat, ringkasan armada lengkap, serta perintah cut-off BELUM diaktifkan pada build ini.
+Perintah cut-off harus ditambahkan setelah protokol perangkat dan hak akses server
+diverifikasi, dengan konfirmasi dua langkah dan audit log. Jangan menganggap fitur
+tersebut sudah tersedia hanya dari paket ini.
+
+Sebelum dipakai, uji login satu akun user biasa dan pastikan /kendaraan hanya
+menampilkan perangkat yang memang diizinkan di Traccar. Jika API tidak merespons,
+periksa TRACCAR_API_URL; halaman web login saja belum membuktikan jalur API benar.

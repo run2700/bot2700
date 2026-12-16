@@ -36,7 +36,7 @@ if ! command -v tesseract >/dev/null 2>&1; then
 fi
 "$APP_DIR/venv/bin/pip" install --upgrade \
   "python-telegram-bot>=20,<23" "PyMySQL>=1.1" "python-dotenv>=1.0" \
-  "Pillow>=10" "zxing-cpp>=2.2"
+  "Pillow>=10" "zxing-cpp>=2.2" "cryptography>=42"
 
  echo "[4/5] Memastikan konfigurasi tambahan tersedia (isi .env lama dipertahankan)..."
 "$APP_DIR/venv/bin/python" - <<'PY'
@@ -47,10 +47,16 @@ defaults = {
     'TRACKER_LOG_PATH': '/opt/traccar/logs/tracker-server.log',
     'GPS_ACTIVE_MINUTES': '10',
     'UNWIRED_API_URL': 'https://ap1.unwiredlabs.com/v2/process',
+    'TRACCAR_URL': 'https://track.metbwk.my.id/qwe123900',
+    'TRACCAR_API_URL': 'https://track.metbwk.my.id/qwe123900/api',
 }
 for key, value in defaults.items():
     if not any(line.startswith(key + '=') for line in lines):
         lines.append(f'{key}={value}')
+if not any(line.startswith('SESSION_FERNET_KEY=') for line in lines):
+    import subprocess
+    key = subprocess.check_output(['/opt/imei-bot/venv/bin/python', '-c', 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'], text=True).strip()
+    lines.append(f'SESSION_FERNET_KEY={key}')
 tmp = p.with_suffix('.env.tmp')
 tmp.write_text('\n'.join(lines) + '\n')
 tmp.chmod(0o600)

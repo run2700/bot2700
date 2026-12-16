@@ -27,7 +27,7 @@ echo "== 2/7 Menyiapkan direktori dan virtualenv =="
 install -d -m 0750 "$APP_DIR"
 python3 -m venv "$APP_DIR/venv"
 "$APP_DIR/venv/bin/pip" install --upgrade pip
-"$APP_DIR/venv/bin/pip" install "python-telegram-bot>=20,<23" "PyMySQL>=1.1" "python-dotenv>=1.0" "Pillow>=10" "zxing-cpp>=2.2"
+"$APP_DIR/venv/bin/pip" install "python-telegram-bot>=20,<23" "PyMySQL>=1.1" "python-dotenv>=1.0" "Pillow>=10" "zxing-cpp>=2.2" "cryptography>=42"
 
 echo "== 3/7 Meminta konfigurasi =="
 read -r -p "Token BOT Telegram BARU dari BotFather: " BOT_TOKEN
@@ -61,9 +61,13 @@ DB_NAME=${DB_NAME}
 DB_USER=${DB_USER}
 DB_PASSWORD=${DB_PASSWORD}
 LOOKBACK_HOURS=3
+TRACCAR_URL=https://track.metbwk.my.id/qwe123900
+TRACCAR_API_URL=https://track.metbwk.my.id/qwe123900/api
 EOF
 chmod 600 "$APP_DIR/.env"
-unset BOT_TOKEN DB_PASSWORD
+SESSION_FERNET_KEY=$("$APP_DIR/venv/bin/python" -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')
+printf '\nSESSION_FERNET_KEY=%s\n' "$SESSION_FERNET_KEY" >> "$APP_DIR/.env"
+unset BOT_TOKEN DB_PASSWORD SESSION_FERNET_KEY
 
 echo "== 5/7 Membuat program bot =="
 install -o root -g root -m 0750 "$SCRIPT_DIR/bot.py" "$APP_DIR/bot.py"
