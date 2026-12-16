@@ -105,7 +105,7 @@ def traccar_login(email, password):
         if first:
             cookies.append(first)
     if not cookies:
-        raise RuntimeError('Server tidak mengirim cookie sesi. Periksa alamat API/proxy Traccar.')
+        raise RuntimeError('Server tidak mengirim cookie sesi. Periksa konfigurasi koneksi layanan.')
     cookie = '; '.join(cookies)
     # Validate the session and retrieve the account's permitted devices.
     traccar_request('/devices', cookie=cookie)
@@ -150,6 +150,13 @@ def init_user_db():
         conn.execute('''CREATE TABLE IF NOT EXISTS traccar_sessions (
             user_id INTEGER PRIMARY KEY, email TEXT NOT NULL, encrypted_cookie TEXT NOT NULL,
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS alarm_subscriptions (
+            user_id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS bot_state (
+            state_key TEXT PRIMARY KEY, state_value TEXT NOT NULL
         )''')
         conn.commit()
 
@@ -644,12 +651,12 @@ def format_gps_position(position):
         return '🛰️ GPS perangkat: belum ada titik GPS valid di database Traccar.'
     lat, lon = float(position['latitude']), float(position['longitude'])
     when = position.get('fixtime') or 'Tidak tersedia'
-    address = position.get('address') or 'Alamat belum tersedia di Traccar'
+    address = position.get('address') or 'Alamat belum tersedia'
     maps = f'https://www.google.com/maps?q={lat:.6f},{lon:.6f}'
     speed = position.get('speed')
     speed_text = f"\nKecepatan: {float(speed):.1f} knot" if speed is not None else ''
     return (
-        '🛰️ GPS PERANGKAT (data GPS Traccar)\n'
+        '🛰️ GPS KENDARAAN\n'
         f'Waktu: {when}\nLatitude: {lat:.6f}\nLongitude: {lon:.6f}'
         f'{speed_text}\nAlamat: {address}\nPeta GPS: {maps}'
     )
@@ -664,7 +671,7 @@ async def run_imei_check(message, imei: str, mode: str = 'gps', user_id=None):
             return
         except Exception:
             log.exception('Pemeriksaan hak akses Traccar gagal')
-            await message.reply_text('Gagal memeriksa hak akses Traccar. Periksa URL API dan koneksi server.')
+            await message.reply_text('Gagal memeriksa akses kendaraan. Coba beberapa saat lagi.')
             return
         if not allowed:
             await message.reply_text('⛔ Kendaraan/IMEI tersebut tidak terdaftar pada akun kendaraan Anda.')
@@ -800,11 +807,11 @@ async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update):
         return await deny(update)
     if is_admin(update):
-        return await update.effective_message.reply_text('Admin utama memakai akses admin bot dan tidak perlu login Traccar per-user.')
+        return await update.effective_message.reply_text('Admin utama memakai akses khusus dan tidak perlu login akun kendaraan.')
     if update.effective_chat and update.effective_chat.type != 'private':
         return await update.effective_message.reply_text('Demi keamanan, jalankan /login hanya di chat pribadi dengan bot.')
     if not context.args or '@' not in context.args[0]:
-        return await update.effective_message.reply_text('Format: /login email_traccar\nSetelah itu bot akan meminta password melalui pesan pribadi.')
+        return await update.effective_message.reply_text('Format: /login email_akun\nSetelah itu bot akan meminta password melalui pesan pribadi.')
     context.user_data['traccar_login_email'] = context.args[0].strip()
     context.user_data['awaiting_traccar_password'] = True
     await update.effective_message.reply_text('Kirim password akun kendaraan Anda sebagai pesan berikutnya di chat pribadi ini. Pesan password akan dihapus otomatis jika Telegram mengizinkan.')
@@ -818,7 +825,7 @@ async def logout_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         conn.commit()
     context.user_data.pop('awaiting_traccar_password', None)
     context.user_data.pop('traccar_login_email', None)
-    await update.effective_message.reply_text('Anda sudah logout dari sesi Traccar bot.')
+    await update.effective_message.reply_text('Anda sudah keluar dari akun kendaraan.')
 
 
 async def kendaraan_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -869,12 +876,118 @@ def find_device_by_plate(plate):
         conn.close()
 
 
+
+def get_alarm_subscription(user_id):
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        row = conn.execute('SELECT enabled FROM alarm_subscriptions WHERE user_id=?', (user_id,)).fetchone()
+        return bool(row and row[0])
+
+
+def set_alarm_subscription(user_id, enabled):
+    with sqlite3.connect(USER_DB_PATH) as conn:
+        conn.execute("INSERT INTO alarm_subscriptions(user_id, enabled, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled, updated_at=CURRENT_TIMESTAMP", (user_id, 1 if enabled else 0))
+        conn.commit()
+
+
+def alarm_event_batch():
+    """Read new alarm/geofence events. Cursor is advanced only after retrieval."""
+    conn = pymysql.connect(**DB_CONFIG)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM tc_events ORDER BY id DESC LIMIT 1")
+            newest = cur.fetchone()
+            newest_id = int(newest['id']) if newest else 0
+            with sqlite3.connect(USER_DB_PATH) as local:
+                row = local.execute("SELECT state_value FROM bot_state WHERE state_key='last_alarm_event_id'").fetchone()
+                if row is None:
+                    local.execute("INSERT INTO bot_state(state_key,state_value) VALUES('last_alarm_event_id',?)", (str(newest_id),))
+                    local.commit()
+                    return []
+                last_id = int(row[0])
+            if newest_id <= last_id:
+                return []
+            cur.execute("""SELECT e.id,e.deviceid,e.eventtime,e.type,e.geofenceid,e.attributes,
+                                  d.name AS device_name,d.uniqueid AS imei,g.name AS geofence_name
+                           FROM tc_events e
+                           LEFT JOIN tc_devices d ON d.id=e.deviceid
+                           LEFT JOIN tc_geofences g ON g.id=e.geofenceid
+                           WHERE e.id > %s AND e.id <= %s
+                             AND (e.type='alarm' OR e.type IN ('geofenceEnter','geofenceExit'))
+                           ORDER BY e.id ASC LIMIT 300""", (last_id, newest_id))
+            events = cur.fetchall()
+            with sqlite3.connect(USER_DB_PATH) as local:
+                local.execute("INSERT INTO bot_state(state_key,state_value) VALUES('last_alarm_event_id',?) ON CONFLICT(state_key) DO UPDATE SET state_value=excluded.state_value", (str(newest_id),))
+                local.commit()
+            return events
+    finally:
+        conn.close()
+
+
+def describe_alarm_event(event):
+    typ = event.get('type') or ''
+    attrs = event.get('attributes') or '{}'
+    try:
+        data = json.loads(attrs) if isinstance(attrs, str) else attrs
+    except Exception:
+        data = {}
+    alarm = str(data.get('alarm') or data.get('type') or '').strip()
+    names = {
+        'powerCut': 'POWER CUT OFF', 'lowBattery': 'BATERAI KENDARAAN LEMAH',
+        'sos': 'TOMBOL SOS AKTIF', 'vibration': 'GETARAN TERDETEKSI',
+        ' tampering': 'GANGGUAN PERANGKAT', 'overspeed': 'KECEPATAN BERLEBIH',
+        'gpsAntennaCut': 'ANTENA GPS TERPUTUS', 'jamming': 'SINYAL TERGANGGU',
+    }
+    if typ == 'geofenceEnter':
+        title = 'KENDARAAN MASUK AREA'
+    elif typ == 'geofenceExit':
+        title = 'KENDARAAN KELUAR AREA'
+    elif typ == 'alarm':
+        title = names.get(alarm, ('ALARM: ' + alarm) if alarm else 'ALARM KENDARAAN')
+    else:
+        title = 'EVENT KENDARAAN'
+    when = event.get('eventtime')
+    if hasattr(when, 'strftime'):
+        when = when.strftime('%d-%m-%Y %H:%M:%S')
+    lines = [f'🚨 {title}', f"Kendaraan: {event.get('device_name') or '-'}"]
+    if event.get('geofence_name'):
+        lines.append(f"Area: {event['geofence_name']}")
+    lines.append(f"Waktu: {when or '-'}")
+    return '\n'.join(lines)
+
+
+async def alarm_notification_worker(app):
+    """Poll events and deliver only to users subscribed and authorized for that device."""
+    while True:
+        try:
+            events = await asyncio.to_thread(alarm_event_batch)
+            if events:
+                with sqlite3.connect(USER_DB_PATH) as conn:
+                    subscribers = [r[0] for r in conn.execute('SELECT user_id FROM alarm_subscriptions WHERE enabled=1').fetchall()]
+                for event in events:
+                    if not event.get('imei'):
+                        continue
+                    text_message = describe_alarm_event(event)
+                    for uid in subscribers:
+                        try:
+                            if uid not in ADMIN_USERS:
+                                allowed = await asyncio.to_thread(device_allowed, uid, str(event['imei']))
+                                if not allowed:
+                                    continue
+                            await app.bot.send_message(chat_id=uid, text=text_message)
+                        except Exception:
+                            log.exception('Gagal mengirim notifikasi alarm ke pengguna %s', uid)
+        except Exception:
+            log.exception('Pemeriksaan notifikasi alarm gagal')
+        await asyncio.sleep(max(10, int(os.getenv('ALARM_POLL_SECONDS', '15'))))
+
+
 MENU = ReplyKeyboardMarkup(
     [
         [KeyboardButton('📍 CEK POS'), KeyboardButton('🔢 CEK IMEI')],
         [KeyboardButton('🚘 CEK PLAT NOMOR'), KeyboardButton('🚗 DAFTAR KENDARAAN')],
         [KeyboardButton('📡 STATUS GPS'), KeyboardButton('📷 SCAN FOTO IMEI')],
         [KeyboardButton('🔐 LOGIN AKUN'), KeyboardButton('🚪 LOGOUT')],
+        [KeyboardButton('🔔 NOTIFIKASI ALARM')],
         [KeyboardButton('👤 AKUN SAYA'), KeyboardButton('❓ BANTUAN')],
     ],
     resize_keyboard=True,
@@ -897,10 +1010,10 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not authorized(update):
         return await deny(update)
     await update.effective_message.reply_text(
-        'Login akun kendaraan: /login email_anda (password diminta terpisah). Daftar kendaraan: /kendaraan. Logout: /logout.\n'
-        'Pilih CEK LOKASI IMEI atau CEK STATUS GPS.\n'
+        'Gunakan tombol LOGIN AKUN untuk masuk dan LOGOUT untuk keluar. Daftar kendaraan tersedia melalui tombol DAFTAR KENDARAAN.\n'
+        'Pilih CEK POS atau STATUS GPS.\n'
         'Untuk status GPS, Anda dapat mengetik IMEI 14–16 digit atau mengirim foto barcode.\n'
-        'Log dibaca satu kali sampai selesai dan maksimal 5 baris terbaru yang cocok akan ditampilkan.',
+        'Gunakan tombol NOTIFIKASI ALARM untuk menerima Power Cut Off, baterai lemah, geofence, dan alarm kendaraan lain yang tersedia.',
         reply_markup=MENU,
     )
 
@@ -957,7 +1070,7 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.effective_chat.send_message('✅ Login akun kendaraan berhasil. Silakan pilih menu kendaraan.')
         except Exception:
             log.exception('Login akun kendaraan gagal untuk user %s', update.effective_user.id)
-            await update.effective_chat.send_message('❌ Login gagal. Periksa email/password, URL API, atau konfigurasi reverse proxy. Coba /login email_anda lagi.')
+            await update.effective_chat.send_message('❌ Login gagal. Periksa email dan password akun kendaraan. Coba /login email_anda lagi.')
         return
     if value == '🔐 LOGIN AKUN':
         if is_admin(update):
@@ -970,7 +1083,25 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         with sqlite3.connect(USER_DB_PATH) as conn:
             conn.execute('DELETE FROM traccar_sessions WHERE user_id=?', (update.effective_user.id,))
             conn.commit()
-        await message.reply_text('Anda sudah logout dari Traccar.', reply_markup=MENU)
+        await message.reply_text('Anda sudah keluar dari akun kendaraan.', reply_markup=MENU)
+        return
+    if value == '🔔 NOTIFIKASI ALARM':
+        current = get_alarm_subscription(update.effective_user.id)
+        if current:
+            set_alarm_subscription(update.effective_user.id, False)
+            await message.reply_text('🔕 Notifikasi alarm DIMATIKAN.', reply_markup=MENU)
+            return
+        if not is_admin(update) and not get_traccar_session(update.effective_user.id):
+            await message.reply_text('Silakan LOGIN AKUN terlebih dahulu untuk mengaktifkan notifikasi kendaraan.', reply_markup=MENU)
+            return
+        if not is_admin(update):
+            try:
+                await asyncio.to_thread(traccar_devices, update.effective_user.id)
+            except Exception:
+                await message.reply_text('Akun kendaraan belum dapat diperiksa. Silakan LOGIN AKUN kembali.', reply_markup=MENU)
+                return
+        set_alarm_subscription(update.effective_user.id, True)
+        await message.reply_text('🔔 Notifikasi alarm AKTIF. Bot akan mengirim Power Cut Off, baterai lemah, masuk/keluar area, dan alarm lain yang tercatat untuk kendaraan akun Anda.', reply_markup=MENU)
         return
     if value == '👤 AKUN SAYA':
         session = get_traccar_session(update.effective_user.id)
@@ -1023,7 +1154,7 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if context.user_data.pop('awaiting_traccar_email', False):
         if '@' not in value or len(value) > 254:
             context.user_data['awaiting_traccar_email'] = True
-            await message.reply_text('Email tidak valid. Kirim email Traccar yang benar.')
+            await message.reply_text('Email tidak valid. Kirim email akun kendaraan yang benar.')
             return
         context.user_data['traccar_login_email'] = value
         context.user_data['awaiting_traccar_password'] = True
@@ -1033,7 +1164,7 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             matches = await asyncio.to_thread(find_device_by_plate, value)
             if not matches:
-                await message.reply_text('Plat tidak ditemukan di database Traccar.', reply_markup=MENU)
+                await message.reply_text('Plat kendaraan tidak ditemukan.', reply_markup=MENU)
                 return
             lines = []
             for d in matches:
@@ -1054,7 +1185,7 @@ async def text_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     mode = context.user_data.get('imei_mode')
     if re.fullmatch(r'\d{14,16}', value):
         if not mode:
-            await message.reply_text('Pilih menu CEK LOKASI IMEI atau CEK STATUS GPS terlebih dahulu.', reply_markup=MENU)
+            await message.reply_text('Pilih menu CEK POS atau STATUS GPS terlebih dahulu.', reply_markup=MENU)
             return
         await run_imei_check(message, value, mode, update.effective_user.id)
         return
@@ -1095,7 +1226,9 @@ def main():
     if not ADMIN_USERS:
         raise RuntimeError('ALLOWED_USERS kosong; isi ID Telegram admin utama di .env.')
     init_user_db()
-    app = Application.builder().token(TOKEN).build()
+    async def on_startup(application):
+        application.create_task(alarm_notification_worker(application))
+    app = Application.builder().token(TOKEN).post_init(on_startup).build()
     app.add_handler(CommandHandler('start', start))
     app.add_handler(CommandHandler('login', login_cmd))
     app.add_handler(CommandHandler('logout', logout_cmd))

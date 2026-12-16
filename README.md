@@ -30,3 +30,7 @@ Catatan:
 - Pencarian plat menggunakan nama perangkat (`tc_devices.name`). Pastikan nama perangkat di Traccar memuat nomor plat.
 - Kontrol mesin, notifikasi alarm push, geofence, dan riwayat perjalanan belum diaktifkan oleh paket menu ini. Jangan anggap tombol/fitur tersebut sudah berjalan.
 - URL API Traccar yang dipakai installer mengikuti `TRACCAR_API_URL` di `.env`; verifikasi jalur reverse proxy sebelum mengandalkan login.
+
+
+## Notifikasi alarm Telegram
+Menu NOTIFIKASI ALARM dapat diaktifkan/nonaktifkan per pengguna. Bot memeriksa event baru Power Cut Off, baterai lemah, geofence masuk/keluar, dan alarm lain yang tercatat di database. Pengiriman dibatasi pada kendaraan yang diizinkan untuk akun pengguna. Pemeriksaan berjalan berkala (default 15 detik; dapat diatur dengan ALARM_POLL_SECONDS).
